@@ -1,0 +1,16 @@
+{
+  "name": "@taiinet/storage",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./memory": "./src/memory.ts",
+    "./sqlite": "./src/sqlite.ts",
+    "./indexeddb": "./src/indexeddb.ts"
+  },
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "dependencies": {
+    "@taiinet/core": "workspace:*"
+  }
+}

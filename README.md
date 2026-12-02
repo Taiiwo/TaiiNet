@@ -1,99 +1,55 @@
-# TaiiNet
-Fully decentralized peer to peer mesh networking for the browser. Currently
-WebRTC applications are not decentralized as they require a central signal
-server with access to all the nodes. There is also the scaling problem: When an
-application has enough peer connections in series, there comes a point where
-sending one message to the whole network becomes expensive and slow.
+# TaiiNet (`v0.1` — Phase 1)
 
-TaiiNet solves these problems by using mesh networking for the signalling nodes
-and WebRTC data channels. Imagine a database that could handle more traffic
-the more people used it. Totally trustless, everyone that uses the database
-becomes a part of the distribution network.
+**TaiiNet** is a TypeScript local-first P2P reactive database with built-in browser WebRTC mesh offloading, publisher-side indexed routing, rolling-window Negentropy delta sync, native content-addressed files/blobs, and optional community/self-hosted persistence nodes.
 
-## Decentralized Signalling
-TaiiNet uses a normal SocketIO-based signal server, with the exception that the
-signallers pool together in a mesh network to spread access to clients across
-multiple interchangeable entry points.
+> See [plans/README.md](./plans/README.md) for the full 3-phase roadmap (Microblog -> Discord Clone -> Full-Featured E2EE Discord Stress Test).
 
-## Mesh Networking
-Instead of having each client connected to each other client, mesh networking
-reduces the number of client connections to just a handful.
-When you want to send a message to any number of clients across the network,
-simply tell all the client's you're connected to, and they'll pass the message
-on around the network to everyone who's interested.
+## Architecture
 
-![mesh vs trad](https://tucu.ca/wp-content/uploads/2014/02/traditional-WiFI-vs-mesh-WiFI-network.png)
+- **`packages/core` (`@taiinet/core`)**: RFC 8785 canonical JSON + SHA-256 hashing, Ed25519 identity (`@noble/curves`), signed immutable `TaiiEvent`, Mongo-style query-as-validator (ReDoS-safe), `defineSchema()` + publisher-side index fan-out planner, self-certifying LWW/Set/custom reducers, rolling-window-aware binary Negentropy sync (`sinceTs` / `windowFloor`), SHA-256 content-addressed blob chunking, and tagged binary wire framing.
+- **`packages/storage` (`@taiinet/storage`)**: Pluggable persistence adapters sharing one parity-tested contract with oldest-first rolling-window eviction and native blob storage: `IndexedDBAdapter` (browser), dual-runtime `SQLiteAdapter` (`bun:sqlite` on Bun & `node:sqlite` on Node 22+), and `MemoryAdapter`.
+- **`packages/mesh` (`@taiinet/mesh`)**: Native `RTCPeerConnection` / `RTCDataChannel` gossip mesh with bounded peer degree, automatic WebSocket & HTTP NAT fallback (`HttpRelayLink`), P2P blob chunk transfer, LRU deduplication, Negentropy sync, and per-peer rate limiting & reputation scoring.
+- **`packages/server` (`@taiinet/server`)**: Unified Bun & Node 22+ server (`taiinet serve`) combining WebRTC signaling, WebSocket relay fallback, `--pin` / `--pin-identity` SQLite persistence, `--peer` server-to-server peering, and `taiinet setup-systemd` for 24/7 Linux background seeders.
+- **`packages/vercel` (`@taiinet/vercel`)**: Vercel-native serverless transport & rolling-window persistence adapter (`createNextRouteHandlers()`). Auto-detects **Upstash Redis / Vercel KV** (`UPSTASH_REDIS_REST_URL` / `KV_REST_API_URL`) and optional **Vercel Blob** (`BLOB_READ_WRITE_TOKEN`) to stay comfortably within free-tier limits while relying on browsers and user-hosted nodes for infinite long-tail archives — or runs with zero external services via an in-memory rolling fallback.
+- **`packages/taiinet` (`taiinet`)**: Public reactive database SDK (`createTaiiNet`, `defineSchema`, `defineCollection`, `put`/`patch`/`delete`/`query`/`watch`, `putBlob`/`getBlob`).
+- **`apps/microblog`**: Flagship Next.js decentralized microblog with first-claim-wins handle registration, profile pictures & file/image attachments, clean read-only network status, and a dedicated **Hosting & Nodes** manager.
 
-## Simple to Use
-TaiiNet can be used just like a database, only it scales automatically.
+## Deploy to Vercel (Zero-Config + Optional Free Upstash / Blob)
 
-```javascript
-// connect to the signallers
-var taiinet = new TaiiNet();
+1. Import this repository in Vercel — root [vercel.json](./vercel.json) automatically builds and deploys `apps/microblog` along with its built-in `/api/taiinet/*` serverless signaling and rolling-window cache endpoints.
+2. **Optional (Recommended for persistence across cold starts):** Add **Upstash Redis** (free tier: 256 MB / 500k commands) and optionally **Vercel Blob** (free tier: 1 GB for media chunks so binary data stays out of Redis) from the Vercel Marketplace. TaiiNet auto-detects `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` and `BLOB_READ_WRITE_TOKEN` with zero code changes.
+3. Optional rolling-window tuning env vars:
+   - `TAIINET_MAX_EVENTS` (default: `2500`)
+   - `TAIINET_MAX_BLOB_MB` (default: `256` with Vercel Blob, `8` with Upstash, `16` in memory)
 
-// get updates to data that matches a query
-var sub = taiinet.subscribe({
-  key: "value", // only data where data[key] == "value"
-  age: {$gt: 4}, // smart queries, that's right!
-  $and: [
-    $or: [
-      name: {$contains: "b"},
-      name: {$contains: "a"}
-    ],
-    type: {$in: [1, 4, 5]}
-  ]
-});
-
-// when anyone on the network sends data that matches our query
-sub.on("data", function(e) {
-  console.log(e.data);
-})
-
-// send some data to interested clients (proxying through other peers)
-sub.send({
-  key: "value",
-  age: 5,
-  name: "aaa",
-  type: 4
-});
-```
-
-## Video/Audio Streaming (Yes, like decentralized Twitch)
-
-> Note: this feature is not implemented at all, but I wanted to outline it
-> because I think it really brings up the value of the project.
-
-This network communicates via RTCDataChannels, which are optimised for video
-and audio streaming. Using this network, it's possible to create a daisy chain
-of datachannels, allowing theoretically infinite users to view the same live
-video and audio feed with small gradually increasing delay. Peers that offer the
-most uplinks would receive the video first, (Peers that don't have any uplinks
-will be removed for DoS prevention), and distribute the video down the chain,
-again (recommending high uplink peers to it's parent peer for consideration).
-
-This could also be used for group conferencing of larger numbers than standard
-WebRTC connections due to the more efficient distribution of stream uploading.
-
-## ToDo:
-- Improve mesh networking algorithm
-- Create a script for people to seed data outside of the browser
-- Test network stability
-- Implement public-private key encryption
-- Test network security
-- Create demo application for showcasing
-- Implement video/audio streaming
-
-## Getting Started
-
-To install and run the TaiiNet demo run:
+## Quick Start (Local Development)
 
 ```bash
-sudo pip install -r requirements.txt
-python signaler.py
-```
-Then open one of the demo html files!
+# Install workspace dependencies
+bun install
 
-## Disclaimer
-TaiiNet is in active development. Everything is subject to change until release.
-This is quite an ambitious project, and I'm only one person, so pull requests
-are welcome
+# Option A: Zero-config Next.js dev server (uses built-in /api/taiinet rolling cache + WebRTC mesh)
+bun run dev:microblog
+
+# Option B: Also run a local persistent WebSocket SQLite seeder node
+bun run serve -- --port 8787 --db ./taiinet.sqlite --pin all
+
+# Or pin only your identity & specific topics (or install as a Linux systemd service):
+bunx taiinet setup-systemd --install --pin-identity <your-ed25519-pubkey> --pin idx:posts:tags:rust
+```
+
+## Verification & Tests
+
+```bash
+# Unit & integration tests (core, storage, mesh, server, vercel)
+bun test packages/
+
+# TypeScript strict typecheck
+bun run typecheck
+
+# Production Next.js build
+bun run build:microblog
+
+# End-to-end Playwright browser tests (P1-E1..P1-E7)
+bun run test:e2e
+```

@@ -1,0 +1,22 @@
+{
+  "name": "@taiinet/server",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "taiinet": "./src/cli.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "dependencies": {
+    "@taiinet/core": "workspace:*",
+    "@taiinet/storage": "workspace:*",
+    "@taiinet/mesh": "workspace:*",
+    "ws": "^8.18.1"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.0"
+  }
+}

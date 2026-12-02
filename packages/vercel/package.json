@@ -1,0 +1,14 @@
+{
+  "name": "@taiinet/vercel",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "dependencies": {
+    "@taiinet/core": "workspace:*",
+    "@taiinet/storage": "workspace:*"
+  }
+}
