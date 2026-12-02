@@ -597,3 +597,77 @@ test("P1-E7: Zero-config Vercel /api/taiinet serverless adapter syncs 2 tabs & f
     await ctx2.close();
   }
 });
+
+test("P1-E8: Pure P2P cold-incognito sync — zero server persistence; reopening primary tab streams profile & posts to waiting incognito tab without refresh", async ({
+  browser,
+}) => {
+  const port = await getFreePort();
+  // Relay-only signaler with ZERO persistence (`pins: []`)!
+  const signaler = await startSeederProcess({
+    port,
+    dbPath: ":memory:",
+    pins: [],
+  });
+
+  const primaryCtx = await browser.newContext();
+  const incogCtx = await browser.newContext();
+
+  try {
+    const appUrl = `${appServer.url}/?relay=${encodeURIComponent(signaler.wsUrl)}`;
+
+    // 1. Primary browser registers display name, handle & posts, then CLOSES completely
+    const primaryTab1 = await primaryCtx.newPage();
+    await primaryTab1.goto(appUrl);
+    await expect(primaryTab1.getByTestId("hud-ws-relays")).toHaveText("1");
+
+    await primaryTab1.getByTestId("btn-edit-profile").click();
+    await primaryTab1.getByTestId("input-display-name").fill("Taiiwo Primary");
+    await primaryTab1.getByTestId("input-handle").fill("taiiwo_live");
+    await primaryTab1.getByTestId("btn-save-profile").click();
+    await expect(primaryTab1.getByTestId("profile-handle")).toHaveText(
+      "@taiiwo_live",
+    );
+
+    await primaryTab1
+      .getByTestId("composer-input")
+      .fill("Stored only in my browser until I come back online");
+    await primaryTab1.getByTestId("composer-submit").click();
+    await expect(primaryTab1.getByTestId("post-card")).toHaveCount(1);
+
+    await primaryTab1.close();
+
+    // 2. Incognito tab opens while primary is closed -> sees 0 posts (zero server storage!)
+    const incogTab = await incogCtx.newPage();
+    await incogTab.goto(appUrl);
+    await expect(incogTab.getByTestId("hud-ws-relays")).toHaveText("1");
+    await incogTab.waitForTimeout(400);
+    await expect(incogTab.getByTestId("post-card")).toHaveCount(0);
+
+    // 3. Reopen primary tab -> WITHOUT refreshing incognito, profile + post stream automatically over WebRTC!
+    const primaryTab2 = await primaryCtx.newPage();
+    await primaryTab2.goto(appUrl);
+    await expect(primaryTab2.getByTestId("post-card")).toHaveCount(1);
+
+    await expect(incogTab.getByTestId("hud-webrtc-peers")).toHaveText("1", {
+      timeout: 10_000,
+    });
+    await expect(incogTab.getByTestId("post-card").first()).toContainText(
+      "Stored only in my browser until I come back online",
+      { timeout: 10_000 },
+    );
+    await expect(incogTab.getByTestId("post-card").first()).toContainText(
+      "Taiiwo Primary",
+      { timeout: 10_000 },
+    );
+    await expect(incogTab.getByTestId("post-card").first()).toContainText(
+      "@taiiwo_live",
+      { timeout: 10_000 },
+    );
+    // And no false NAT fallback warning!
+    await expect(incogTab.getByTestId("hud-nat-fallback")).toHaveCount(0);
+  } finally {
+    await primaryCtx.close();
+    await incogCtx.close();
+    await signaler.kill();
+  }
+});

@@ -19,6 +19,8 @@ export class MemoryVercelStore implements VercelBackendStore {
   private readonly storage: MemoryAdapter;
   private readonly topicPeers = new Map<string, Map<string, number>>();
   private readonly signalInboxes = new Map<string, SignalRecord[]>();
+  /** Tracks server-arrival timestamp per event so `/poll?since=` delivers backfilled older events too */
+  private readonly receivedLog: { receivedAt: number; event: TaiiEvent }[] = [];
 
   constructor(maxEvents = 2500) {
     this.maxEvents = maxEvents;
@@ -42,12 +44,17 @@ export class MemoryVercelStore implements VercelBackendStore {
     events: readonly TaiiEvent[],
   ): Promise<{ inserted: number; windowFloor: number }> {
     let inserted = 0;
+    const now = Date.now();
     for (const raw of events) {
       const check = verifyEvent(raw);
       if (!check.ok) continue;
       if (await this.storage.putEvent(check.event)) {
         inserted++;
+        this.receivedLog.push({ receivedAt: now, event: check.event });
       }
+    }
+    if (this.receivedLog.length > this.maxEvents) {
+      this.receivedLog.splice(0, this.receivedLog.length - this.maxEvents);
     }
     return { inserted, windowFloor: await this.storage.getWindowFloor() };
   }
@@ -68,19 +75,23 @@ export class MemoryVercelStore implements VercelBackendStore {
     sinceTs: number,
     limit = 100,
   ): Promise<TaiiEvent[]> {
+    const topicSet = new Set(topics);
     const seen = new Set<string>();
     const out: TaiiEvent[] = [];
-    for (const topic of topics) {
-      const items = await this.storage.getTopicNegentropyItems(topic, sinceTs);
-      const ids = items.slice(-limit).map((i) => i.id);
-      const events = await this.storage.getEventsByIds(ids);
-      for (const ev of events) {
-        if (seen.has(ev.id)) continue;
-        seen.add(ev.id);
-        out.push(ev);
+    for (let i = this.receivedLog.length - 1; i >= 0 && out.length < limit; i--) {
+      const entry = this.receivedLog[i]!;
+      if (entry.receivedAt < sinceTs) break;
+      if (seen.has(entry.event.id)) continue;
+      if (
+        topicSet.has("*") ||
+        entry.event.indexes.some((t) => topicSet.has(t))
+      ) {
+        seen.add(entry.event.id);
+        out.push(entry.event);
       }
     }
-    return out.slice(-limit);
+    out.reverse();
+    return out;
   }
 
   async getWindowFloor(): Promise<number> {

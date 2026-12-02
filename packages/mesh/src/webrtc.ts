@@ -39,7 +39,11 @@ export class WebRTCManager {
   constructor(opts: WebRTCManagerOptions) {
     this.opts = opts;
     this.iceServers = opts.iceServers ?? DEFAULT_ICE_SERVERS;
-    this.iceTimeoutMs = opts.iceTimeoutMs ?? 3500;
+    this.iceTimeoutMs = opts.iceTimeoutMs ?? 8000;
+  }
+
+  hasPendingHandshakes(): boolean {
+    return this.pending.size > 0;
   }
 
   static isSupported(): boolean {

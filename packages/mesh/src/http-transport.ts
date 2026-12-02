@@ -40,7 +40,8 @@ export interface HttpRelayMeta {
  * Serverless-compatible HTTP PeerLink for Vercel / Cloudflare / edge deployments.
  * Bootstraps WebRTC signaling & peer discovery over HTTP, runs stateless Negentropy
  * sync against rolling-window Upstash/KV caches, and transfers content-addressed blobs
- * via `/blobs/<hash>` — slowing its poll cadence automatically once WebRTC peers connect.
+ * via `/blobs/<hash>` — adapting its poll cadence (fast during WebRTC handshake,
+ * slow once direct WebRTC peers are established).
  */
 export class HttpRelayLink implements PeerLink {
   readonly id: string;
@@ -55,22 +56,29 @@ export class HttpRelayLink implements PeerLink {
 
   private readonly baseUrl: string;
   private readonly getWebRTCPeerCount: () => number;
+  private readonly hasPendingWebRTC: () => boolean;
   private localPeerId = "";
-  private localPubkey = "";
+  private helloComplete = false;
   private open = true;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
-  private lastPollEventTs = 0;
+  private lastPollReceivedAt = 0;
   private readonly ownTopics = new Set<string>();
   private frameCb: ((frame: WireFrame, byteLength: number) => void) | null = null;
   private closeCb: (() => void) | null = null;
 
   constructor(
     baseUrl: string,
-    opts?: { getWebRTCPeerCount?: () => number },
+    opts?: {
+      localPeerId?: string;
+      getWebRTCPeerCount?: () => number;
+      hasPendingWebRTC?: () => boolean;
+    },
   ) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     this.id = `http:${this.baseUrl}`;
+    this.localPeerId = opts?.localPeerId ?? "";
     this.getWebRTCPeerCount = opts?.getWebRTCPeerCount ?? (() => 0);
+    this.hasPendingWebRTC = opts?.hasPendingWebRTC ?? (() => false);
   }
 
   isOpen(): boolean {
@@ -115,11 +123,27 @@ export class HttpRelayLink implements PeerLink {
     }
   }
 
+  private async sendSubscribeToServer(topics: string[]): Promise<void> {
+    if (!this.localPeerId || topics.length === 0) return;
+    const res = await this.postJson<{
+      peerLists?: Record<string, string[]>;
+    }>("/subscribe", {
+      peerId: this.localPeerId,
+      topics,
+    });
+    if (res?.peerLists) {
+      for (const [topic, peers] of Object.entries(res.peerLists)) {
+        if (peers.length > 0) {
+          this.emit({ type: FrameType.PeerList, topic, peers });
+        }
+      }
+    }
+  }
+
   private async dispatchFrame(frame: WireFrame): Promise<void> {
     switch (frame.type) {
       case FrameType.Hello: {
         this.localPeerId = frame.peerId;
-        this.localPubkey = frame.pubkey;
         const res = await this.postJson<{
           peerId: string;
           pubkey?: string;
@@ -138,6 +162,7 @@ export class HttpRelayLink implements PeerLink {
           this.close();
           return;
         }
+        this.helloComplete = true;
         this.remotePeerId = res.peerId;
         this.remoteWindowFloor = res.windowFloor ?? 0;
         this.meta = {
@@ -155,26 +180,18 @@ export class HttpRelayLink implements PeerLink {
           version: 1,
           windowFloor: res.windowFloor,
         });
-        this.schedulePoll(300);
+        // Flush any topics subscribed before Hello finished
+        if (this.ownTopics.size > 0) {
+          await this.sendSubscribeToServer(Array.from(this.ownTopics));
+        }
+        this.schedulePoll(250);
         break;
       }
 
       case FrameType.Subscribe: {
         for (const t of frame.topics) this.ownTopics.add(t);
-        if (!this.localPeerId) return;
-        const res = await this.postJson<{
-          peerLists?: Record<string, string[]>;
-        }>("/subscribe", {
-          peerId: this.localPeerId,
-          topics: frame.topics,
-        });
-        if (res?.peerLists) {
-          for (const [topic, peers] of Object.entries(res.peerLists)) {
-            if (peers.length > 0) {
-              this.emit({ type: FrameType.PeerList, topic, peers });
-            }
-          }
-        }
+        if (!this.helloComplete || !this.localPeerId) return;
+        await this.sendSubscribeToServer(frame.topics);
         break;
       }
 
@@ -195,6 +212,8 @@ export class HttpRelayLink implements PeerLink {
           topic: frame.topic,
           signal: frame.signal,
         });
+        // Poll quickly while a WebRTC handshake is actively exchanging SDP/ICE
+        this.schedulePoll(300);
         break;
       }
 
@@ -224,7 +243,10 @@ export class HttpRelayLink implements PeerLink {
         }>("/sync", {
           peerId: this.localPeerId,
           topic: frame.topic,
-          since: frame.type === FrameType.NegOpen ? (frame.since ?? this.remoteWindowFloor) : this.remoteWindowFloor,
+          since:
+            frame.type === FrameType.NegOpen
+              ? (frame.since ?? this.remoteWindowFloor)
+              : this.remoteWindowFloor,
           data: bytesToBase64(frame.data),
         });
         if (!res) {
@@ -324,12 +346,13 @@ export class HttpRelayLink implements PeerLink {
     const topics = Array.from(this.ownTopics);
     const params = new URLSearchParams({
       peerId: this.localPeerId,
-      since: String(this.lastPollEventTs),
+      since: String(this.lastPollReceivedAt),
     });
     if (topics.length > 0) {
       params.set("topics", topics.join(","));
     }
 
+    let gotSignals = false;
     try {
       const res = await fetch(`${this.baseUrl}/poll?${params.toString()}`);
       if (res.ok) {
@@ -342,7 +365,10 @@ export class HttpRelayLink implements PeerLink {
           storedEvents?: number;
         };
         if (data.serverTime) {
-          this.lastPollEventTs = Math.max(this.lastPollEventTs, data.serverTime - 500);
+          this.lastPollReceivedAt = Math.max(
+            this.lastPollReceivedAt,
+            data.serverTime - 250,
+          );
         }
         if (data.windowFloor !== undefined) {
           this.remoteWindowFloor = data.windowFloor;
@@ -351,7 +377,8 @@ export class HttpRelayLink implements PeerLink {
         if (data.storedEvents !== undefined) {
           this.meta.storedEvents = data.storedEvents;
         }
-        if (data.signals) {
+        if (data.signals && data.signals.length > 0) {
+          gotSignals = true;
           for (const sig of data.signals) {
             this.emit({
               type: FrameType.Signal,
@@ -379,8 +406,16 @@ export class HttpRelayLink implements PeerLink {
       // network blip; retry next poll
     }
 
-    // Adaptive polling: fast (1.5s) while bootstrapping WebRTC peers; slow (7s) once WebRTC mesh is up
-    const nextDelay = this.getWebRTCPeerCount() > 0 ? 7000 : 1500;
+    // Adaptive polling:
+    // - 350ms while actively exchanging WebRTC SDP/ICE signals
+    // - 1200ms while waiting to discover first WebRTC peers
+    // - 6000ms once direct WebRTC peers are established (saves Vercel/Upstash free-tier budget)
+    const nextDelay =
+      gotSignals || this.hasPendingWebRTC()
+        ? 350
+        : this.getWebRTCPeerCount() > 0
+          ? 6000
+          : 1200;
     this.schedulePoll(nextDelay);
   }
 

@@ -137,7 +137,11 @@ export class MeshNode {
       sendSignal: (to, topic, signal) => this.routeSignal(to, topic, signal),
       onPeerLink: (link, topic) => {
         link.subscribedTopics.add(topic);
-        this.attachLink(link, true);
+        // Only the lexicographically smaller peerId initiates Negentropy over direct
+        // WebRTC links so both sides never collide/overwrite each other's sync sessions!
+        const shouldInitiate =
+          link.remotePeerId !== null && this.peerId < link.remotePeerId;
+        this.attachLink(link, shouldInitiate);
       },
       onFallbackTriggered: () => {
         this.emitStatus();
@@ -224,7 +228,9 @@ export class MeshNode {
 
     if (isHttpRelayUrl(url)) {
       const link = new HttpRelayLink(url, {
+        localPeerId: this.peerId,
         getWebRTCPeerCount: () => this.countWebRTCPeers(),
+        hasPendingWebRTC: () => this.webrtc.hasPendingHandshakes(),
       });
       this.relayLinks.set(url, link);
       link.onClose(() => {
@@ -516,7 +522,7 @@ export class MeshNode {
 
   private async initiateNegentropy(link: PeerLink, topic: string): Promise<void> {
     if (!link.isOpen()) return;
-    const sessionKey = `${link.id}:${topic}`;
+    const sessionKey = `${link.id}:${topic}:out`;
     if (this.activeNegSessions.has(sessionKey)) return;
 
     const localFloor = await this.storage.getWindowFloor();
@@ -570,8 +576,26 @@ export class MeshNode {
       }
 
       case FrameType.Subscribe: {
+        const newlyAdded: string[] = [];
         for (const t of frame.topics) {
-          link.subscribedTopics.add(t);
+          if (!link.subscribedTopics.has(t)) {
+            link.subscribedTopics.add(t);
+            newlyAdded.push(t);
+          }
+        }
+        // On direct P2P links, when the remote peer subscribes to a topic we also
+        // subscribe to, the deterministic initiator immediately reconciles via Negentropy
+        if (
+          link.kind !== "websocket" &&
+          link.kind !== "http" &&
+          link.remotePeerId &&
+          this.peerId < link.remotePeerId
+        ) {
+          for (const t of newlyAdded) {
+            if (this.subscribedTopics.has(t)) {
+              void this.initiateNegentropy(link, t);
+            }
+          }
         }
         break;
       }
@@ -609,22 +633,29 @@ export class MeshNode {
         const sinceTs = Math.max(localFloor, frame.since ?? 0);
         const items = await this.storage.getTopicNegentropyItems(frame.topic, sinceTs);
         const neg = new Negentropy(items, { sinceTs });
-        const sessionKey = `${link.id}:${frame.topic}`;
+        const sessionKey = `${link.id}:${frame.topic}:in`;
         this.activeNegSessions.set(sessionKey, neg);
         await this.processNegStep(link, sessionKey, frame.topic, neg, frame.data);
         break;
       }
 
       case FrameType.NegMsg: {
-        const sessionKey = `${link.id}:${frame.topic}`;
-        const neg = this.activeNegSessions.get(sessionKey);
-        if (!neg) return;
+        const outKey = `${link.id}:${frame.topic}:out`;
+        const inKey = `${link.id}:${frame.topic}:in`;
+        const sessionKey = this.activeNegSessions.has(outKey)
+          ? outKey
+          : this.activeNegSessions.has(inKey)
+            ? inKey
+            : null;
+        if (!sessionKey) return;
+        const neg = this.activeNegSessions.get(sessionKey)!;
         await this.processNegStep(link, sessionKey, frame.topic, neg, frame.data);
         break;
       }
 
       case FrameType.NegClose: {
-        this.finishNegSession(`${link.id}:${frame.topic}`);
+        this.finishNegSession(`${link.id}:${frame.topic}:out`);
+        this.finishNegSession(`${link.id}:${frame.topic}:in`);
         break;
       }
 
@@ -826,7 +857,7 @@ export class MeshNode {
       wsRelays,
       httpRelays,
       memoryPeers,
-      natFallback: this.webrtc.natFallback,
+      natFallback: this.webrtc.natFallback && webrtcPeers === 0,
       seedersDisconnected: this.seedersDisconnected,
       syncStatus,
       subscribedTopics: Array.from(this.subscribedTopics).sort(),

@@ -87,10 +87,12 @@ export class UpstashVercelStore implements VercelBackendStore {
       return { inserted: 0, windowFloor };
     }
 
+    const now = Date.now();
     const cmds: unknown[][] = [];
     for (const ev of valid) {
       cmds.push(["SET", this.key(`event:${ev.id}`), JSON.stringify(ev), "NX"]);
       cmds.push(["ZADD", this.key("events:order"), ev.createdAt, ev.id]);
+      cmds.push(["ZADD", this.key("events:received"), now, ev.id]);
       for (const topic of ev.indexes) {
         cmds.push(["ZADD", this.key(`topic:${topic}`), ev.createdAt, ev.id]);
       }
@@ -102,7 +104,7 @@ export class UpstashVercelStore implements VercelBackendStore {
     let cursor = 0;
     for (const ev of valid) {
       if (results[cursor] === "OK") inserted++;
-      cursor += 2 + ev.indexes.length;
+      cursor += 3 + ev.indexes.length;
     }
 
     const totalCount = Number(results[results.length - 1]) || 0;
@@ -140,6 +142,7 @@ export class UpstashVercelStore implements VercelBackendStore {
     for (const id of victimIds) {
       delCmds.push(["DEL", this.key(`event:${id}`)]);
       delCmds.push(["ZREM", this.key("events:order"), id]);
+      delCmds.push(["ZREM", this.key("events:received"), id]);
     }
     for (const ev of victimEvents) {
       for (const topic of ev.indexes) {
@@ -199,23 +202,25 @@ export class UpstashVercelStore implements VercelBackendStore {
   ): Promise<TaiiEvent[]> {
     if (topics.length === 0) return [];
     const minScore = sinceTs > 0 ? sinceTs : "-inf";
-    const cmds = topics.map((t) => [
-      "ZRANGEBYSCORE",
-      this.key(`topic:${t}`),
-      minScore,
-      "+inf",
-      "LIMIT",
-      0,
-      limit,
+    const [recentIds] = await this.pipeline([
+      [
+        "ZRANGEBYSCORE",
+        this.key("events:received"),
+        minScore,
+        "+inf",
+        "LIMIT",
+        0,
+        limit * 2,
+      ],
     ]);
-    const lists = await this.pipeline(cmds);
-    const ids = new Set<string>();
-    for (const list of lists) {
-      if (Array.isArray(list)) {
-        for (const id of list) ids.add(String(id));
-      }
-    }
-    return this.getEventsByIds(Array.from(ids).slice(-limit));
+    if (!Array.isArray(recentIds) || recentIds.length === 0) return [];
+    const events = await this.getEventsByIds(recentIds.map(String));
+    const topicSet = new Set(topics);
+    return events
+      .filter(
+        (ev) => topicSet.has("*") || ev.indexes.some((t) => topicSet.has(t)),
+      )
+      .slice(-limit);
   }
 
   async subscribePeer(

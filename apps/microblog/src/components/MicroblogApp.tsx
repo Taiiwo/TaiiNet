@@ -147,7 +147,7 @@ export function MicroblogApp() {
     const dbName = params.get("db") ?? "taiinet-microblog-v1";
     const iceTimeoutMs = params.get("iceTimeoutMs")
       ? Number(params.get("iceTimeoutMs"))
-      : 3500;
+      : 8000;
     const disableWebRTC = params.get("disableWebRTC") === "1";
 
     setBrowserOffline(!navigator.onLine);
