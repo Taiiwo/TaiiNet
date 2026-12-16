@@ -196,8 +196,8 @@ async function main() {
       offsetMs: 12 * 60_000,
     },
     {
-      file: "taiinet-mesh-demo.mp4",
-      mimeType: "video/mp4",
+      file: "taiinet-mesh-demo.webm",
+      mimeType: "video/webm",
       caption:
         "Testing native chunked video over TaiiNet! Split into 48 KB SHA-256 chunks, verified on arrival, and played inline in the browser. #video #taiinet #p2p",
       offsetMs: 5 * 60_000,
