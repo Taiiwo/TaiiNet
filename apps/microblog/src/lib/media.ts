@@ -68,3 +68,38 @@ export function isImageMime(mimeType: string): boolean {
 export function isVideoMime(mimeType: string): boolean {
   return mimeType.startsWith("video/");
 }
+
+/**
+ * Extracts pasted image/file items from a clipboard paste event.
+ * Assigns a clean timestamped filename when clipboard screenshots lack a real name.
+ */
+export function extractPastedFiles(clipboardData: DataTransfer | null): File[] {
+  if (!clipboardData) return [];
+  const files: File[] = [];
+
+  if (clipboardData.items && clipboardData.items.length > 0) {
+    for (let i = 0; i < clipboardData.items.length; i++) {
+      const item = clipboardData.items[i]!;
+      if (item.kind !== "file") continue;
+      const f = item.getAsFile();
+      if (!f) continue;
+      if (f.name && f.name !== "image.png" && f.name !== "blob") {
+        files.push(f);
+      } else {
+        const ext = (f.type.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "");
+        files.push(
+          new File([f], `pasted-${Date.now()}-${i}.${ext || "png"}`, {
+            type: f.type || "image/png",
+          }),
+        );
+      }
+    }
+  } else if (clipboardData.files && clipboardData.files.length > 0) {
+    for (let i = 0; i < clipboardData.files.length; i++) {
+      const f = clipboardData.files[i]!;
+      files.push(f);
+    }
+  }
+
+  return files;
+}

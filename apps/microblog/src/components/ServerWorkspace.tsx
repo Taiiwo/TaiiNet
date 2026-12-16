@@ -2,14 +2,16 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
   Bell,
   BellOff,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Columns3,
   Copy,
-  FileText,
   Folder,
   HardDrive,
   Hash,
@@ -21,14 +23,14 @@ import {
   Paperclip,
   Plus,
   Radio,
+  Search,
   Send,
   Settings,
   Shield,
-  ShieldCheck,
+  Tag,
   Terminal,
   Trash2,
   UserMinus,
-  Users,
   Volume2,
   X,
 } from "lucide-react";
@@ -65,6 +67,7 @@ import {
 } from "taiinet";
 import { AvatarBadge, PostAttachmentItem } from "@/components/BlobMedia";
 import { StageRoomPanel } from "@/components/StageRoomPanel";
+import { extractPastedFiles } from "@/lib/media";
 import {
   type ChannelCardStatePayload,
   type ChannelMessagePayload,
@@ -77,6 +80,7 @@ import {
   shortKey,
   type SpaceGovernancePayload,
 } from "@/lib/schema";
+import { useAutoScroll } from "@/lib/useAutoScroll";
 import type {
   InboxNoticePayload,
   LocalPrivateSpaceRecord,
@@ -110,6 +114,16 @@ interface UnifiedChannelMessage {
   kanbanColumn?: string;
   folderPath?: string;
   attachments?: BlobManifest[];
+}
+
+function normalizeTag(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^#+/, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
 }
 
 export function ServerWorkspace({
@@ -170,9 +184,32 @@ export function ServerWorkspace({
     null,
   );
   const [threadReplyText, setThreadReplyText] = useState("");
+  const [threadAttachments, setThreadAttachments] = useState<BlobManifest[]>(
+    [],
+  );
   const [selectedFolderFilter, setSelectedFolderFilter] =
     useState<string>("ALL");
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const threadFileRef = useRef<HTMLInputElement | null>(null);
+
+  // Flexible Tagging & Kanban customization state
+  const [selectedFilterTags, setSelectedFilterTags] = useState<string[]>([]);
+  const [boardSearch, setBoardSearch] = useState("");
+  const [kanbanSort, setKanbanSort] = useState<
+    "newest" | "oldest" | "replies" | "status"
+  >("newest");
+  const [collapsedCols, setCollapsedCols] = useState<Record<string, boolean>>(
+    {},
+  );
+  const [showAllColumn, setShowAllColumn] = useState(true);
+  const [localCustomCols, setLocalCustomCols] = useState<
+    Record<string, string[]>
+  >({});
+  const [newColName, setNewColName] = useState("");
+  const [showAddCol, setShowAddCol] = useState(false);
+  const [taggingCardId, setTaggingCardId] = useState<string | null>(null);
+  const [tagInputDraft, setTagInputDraft] = useState("");
+  const [draggedCardId, setDraggedCardId] = useState<string | null>(null);
 
   // Typing indicators
   const [typingPeers, setTypingPeers] = useState<Record<string, number>>({});
@@ -251,7 +288,7 @@ export function ServerWorkspace({
     return () => clearInterval(id);
   }, []);
 
-  // Decrypt Private Server events (governance + channel messages + card state) OR read Public Server collections
+  // Decrypt Private Server events OR read Public Server collections
   const { govInputs, allMessages, cardOverrides, undecryptableEnvelopes } =
     useMemo(() => {
       if (!isPrivate) {
@@ -345,13 +382,11 @@ export function ServerWorkspace({
       };
     }, [isPrivate, govDocs, msgDocs, cardStateDocs, rawEnvelopes, keyring]);
 
-  // Reduce causal SpaceState deterministically!
   const spaceState: SpaceState | null = useMemo(
     () => reduceSpaceGovernance(govInputs),
     [govInputs],
   );
 
-  // Helper to emit a signed governance action (plaintext for public, blind-sealed for private)
   const emitGovernance = async (action: GovernanceAction) => {
     const payload: SpaceGovernancePayload = {
       spaceId,
@@ -383,7 +418,6 @@ export function ServerWorkspace({
     }
   };
 
-  // Auto-emit member.join once when entering a server we haven't formally joined yet
   const autoJoinAttemptedRef = useRef<string | null>(null);
   useEffect(() => {
     if (!spaceState) return;
@@ -428,14 +462,46 @@ export function ServerWorkspace({
     ? (viewModeOverride[activeChannel.id] ?? activeChannel.defaultView)
     : "chat";
 
-  // Channel messages filtered through causal RBAC omission (slow mode, ATTACH_FILES, bans, moderated deletes, READ_MESSAGE_HISTORY!)
+  const kanbanCols = useMemo(() => {
+    if (!activeChannel) return DEFAULT_KANBAN_COLUMNS;
+    return (
+      localCustomCols[activeChannel.id] ??
+      (activeChannel.kanbanColumns && activeChannel.kanbanColumns.length > 0
+        ? activeChannel.kanbanColumns
+        : DEFAULT_KANBAN_COLUMNS)
+    );
+  }, [activeChannel, localCustomCols]);
+
+  // Channel messages filtered through causal RBAC omission
   const channelMessages = useMemo(() => {
     if (!spaceState || !activeChannel) return [];
     const forCh = allMessages.filter((m) => m.channelId === activeChannel.id);
     return filterChannelMessages(spaceState, activeChannel.id, forCh, pubkey);
   }, [spaceState, activeChannel, allMessages, pubkey]);
 
-  // Thread grouping: replying to any message anchors a Thread on its root message!
+  const getEffectiveColumn = (m: UnifiedChannelMessage): string => {
+    const ov = cardOverrides.get(m.entityId);
+    const col = ov?.kanbanColumn ?? m.kanbanColumn;
+    if (col && kanbanCols.includes(col)) return col;
+    return kanbanCols[0] ?? DEFAULT_KANBAN_COLUMNS[0]!;
+  };
+
+  const getEffectiveFolder = (m: UnifiedChannelMessage): string => {
+    const ov = cardOverrides.get(m.entityId);
+    return ov?.folderPath ?? m.folderPath ?? "/";
+  };
+
+  const getEffectiveTags = (m: UnifiedChannelMessage): string[] => {
+    const ov = cardOverrides.get(m.entityId);
+    // If an explicit override tags array exists, treat it as the authoritative merged list;
+    // otherwise start from the hashtags parsed from message text.
+    if (ov && Array.isArray(ov.tags)) {
+      return Array.from(new Set(ov.tags.map(normalizeTag).filter(Boolean)));
+    }
+    return Array.from(new Set((m.tags ?? []).map(normalizeTag).filter(Boolean)));
+  };
+
+  // Thread grouping
   const { rootMessages, repliesByThread, autoJoinedThreads } = useMemo(() => {
     const roots: UnifiedChannelMessage[] = [];
     const byThread = new Map<string, UnifiedChannelMessage[]>();
@@ -463,12 +529,71 @@ export function ServerWorkspace({
     };
   }, [channelMessages, pubkey]);
 
+  // All tags discovered across top-level messages + card overrides in this channel
+  const channelTagCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const m of rootMessages) {
+      for (const t of getEffectiveTags(m)) {
+        counts.set(t, (counts.get(t) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+  }, [rootMessages, cardOverrides]);
+
+  const toggleFilterTag = (tag: string) => {
+    setSelectedFilterTags((prev) =>
+      prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag],
+    );
+  };
+
+  const matchesActiveTagAndSearch = (m: UnifiedChannelMessage): boolean => {
+    if (selectedFilterTags.length > 0) {
+      const cardTags = getEffectiveTags(m);
+      for (const reqTag of selectedFilterTags) {
+        if (!cardTags.includes(reqTag)) return false;
+      }
+    }
+    const q = boardSearch.trim().toLowerCase();
+    if (q) {
+      const cardTags = getEffectiveTags(m);
+      const hay = `${m.title ?? ""} ${m.text} ${cardTags.join(" ")}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  };
+
+  const filteredRootMessages = useMemo(() => {
+    const list = rootMessages.filter(matchesActiveTagAndSearch);
+    return [...list].sort((a, b) => {
+      if (kanbanSort === "oldest") return a.createdAt - b.createdAt;
+      if (kanbanSort === "replies") {
+        return (
+          (repliesByThread.get(b.entityId)?.length ?? 0) -
+          (repliesByThread.get(a.entityId)?.length ?? 0)
+        );
+      }
+      if (kanbanSort === "status") {
+        const ai = kanbanCols.indexOf(getEffectiveColumn(a));
+        const bi = kanbanCols.indexOf(getEffectiveColumn(b));
+        if (ai !== bi) return ai - bi;
+      }
+      return b.createdAt - a.createdAt;
+    });
+  }, [
+    rootMessages,
+    selectedFilterTags,
+    boardSearch,
+    kanbanSort,
+    cardOverrides,
+    repliesByThread,
+    kanbanCols,
+  ]);
+
   const isThreadJoined = (threadId: string): boolean => {
     const key = `${spaceId}:${threadId}`;
     if (vault.threadMembership[key] !== undefined) {
       return vault.threadMembership[key]!;
     }
-    // Enabled by default for threads you created or posted in!
     return autoJoinedThreads.has(threadId);
   };
 
@@ -498,28 +623,72 @@ export function ServerWorkspace({
     }));
   };
 
-  // Messages shown inline in Chat View according to thread visibility preference
   const visibleChatStream = useMemo(() => {
     return channelMessages.filter((m) => {
-      if (!m.threadId) return true;
-      if (threadVisibility === "all") return true;
-      if (threadVisibility === "joined") return isThreadJoined(m.threadId);
-      return false; // "hidden"
+      if (m.threadId) {
+        if (threadVisibility === "hidden") return false;
+        if (threadVisibility === "joined" && !isThreadJoined(m.threadId)) {
+          return false;
+        }
+      }
+      if (selectedFilterTags.length > 0 || boardSearch.trim()) {
+        const root = m.threadId
+          ? channelMessages.find((r) => r.entityId === m.threadId) ?? m
+          : m;
+        return matchesActiveTagAndSearch(root);
+      }
+      return true;
     });
-  }, [channelMessages, threadVisibility, vault.threadMembership, autoJoinedThreads]);
+  }, [
+    channelMessages,
+    threadVisibility,
+    vault.threadMembership,
+    autoJoinedThreads,
+    selectedFilterTags,
+    boardSearch,
+    cardOverrides,
+  ]);
 
-  // Effective Kanban column & folder path per message (combining original message + collaborative card state)
-  const getEffectiveColumn = (m: UnifiedChannelMessage): string => {
-    const ov = cardOverrides.get(m.entityId);
-    return ov?.kanbanColumn ?? m.kanbanColumn ?? DEFAULT_KANBAN_COLUMNS[0]!;
-  };
+  const openThreadRoot = openThreadId
+    ? (channelMessages.find((m) => m.entityId === openThreadId) ?? null)
+    : null;
+  const openThreadReplies = openThreadId
+    ? (repliesByThread.get(openThreadId) ?? [])
+    : [];
 
-  const getEffectiveFolder = (m: UnifiedChannelMessage): string => {
-    const ov = cardOverrides.get(m.entityId);
-    return ov?.folderPath ?? m.folderPath ?? "/";
-  };
+  // Smart Discord-style Auto-Scroll hooks (must stay above early return!)
+  const chatScroll = useAutoScroll(
+    `${spaceId}:${activeChannel?.id ?? ""}:${activeViewMode}`,
+    visibleChatStream.length,
+  );
+  const threadScroll = useAutoScroll(
+    `${spaceId}:${openThreadId ?? ""}`,
+    openThreadReplies.length,
+  );
 
-  // Slow mode check for local user
+  // Filesystem view files aggregation (must stay above early return!)
+  const channelFiles = useMemo(() => {
+    const out: {
+      folder: string;
+      manifest: BlobManifest;
+      message: UnifiedChannelMessage;
+    }[] = [];
+    for (const m of channelMessages) {
+      if (!matchesActiveTagAndSearch(m)) continue;
+      const folder = getEffectiveFolder(m);
+      for (const att of m.attachments ?? []) {
+        out.push({ folder, manifest: att, message: m });
+      }
+    }
+    return out;
+  }, [channelMessages, cardOverrides, selectedFilterTags, boardSearch]);
+
+  const folderList = useMemo(() => {
+    const set = new Set<string>(["/"]);
+    for (const f of channelFiles) set.add(f.folder);
+    return Array.from(set).sort();
+  }, [channelFiles]);
+
   const slowModeRemainingSec = useMemo(() => {
     if (!activeChannel || activeChannel.slowModeSeconds <= 0) return 0;
     if (hasPermission(myChannelPerms, Permissions.MANAGE_MESSAGES)) return 0;
@@ -530,15 +699,20 @@ export function ServerWorkspace({
     return Math.max(0, Math.ceil(activeChannel.slowModeSeconds - elapsed));
   }, [activeChannel, myChannelPerms, channelMessages, pubkey]);
 
-  const handleAttachFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+  const uploadFilesToList = async (
+    files: File[],
+    setter: React.Dispatch<React.SetStateAction<BlobManifest[]>>,
+  ) => {
+    if (files.length === 0) return;
     if (!hasPermission(myChannelPerms, Permissions.ATTACH_FILES)) {
-      setComposerError("You do not have ATTACH_FILES permission in this channel.");
+      setComposerError(
+        "You do not have ATTACH_FILES permission in this channel.",
+      );
       return;
     }
     setComposerError(null);
     const list: BlobManifest[] = [];
-    for (const file of Array.from(files).slice(0, 4)) {
+    for (const file of files.slice(0, 4)) {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const manifest = await client.putBlob(bytes, {
         name: file.name,
@@ -546,8 +720,29 @@ export function ServerWorkspace({
       });
       list.push(manifest);
     }
-    setPendingAttachments((prev) => [...prev, ...list].slice(0, 4));
+    setter((prev) => [...prev, ...list].slice(0, 4));
+  };
+
+  const handleAttachFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    await uploadFilesToList(Array.from(fileList), setPendingAttachments);
     if (fileRef.current) fileRef.current.value = "";
+  };
+
+  const handleComposerPaste = (e: React.ClipboardEvent) => {
+    const pasted = extractPastedFiles(e.clipboardData);
+    if (pasted.length > 0) {
+      e.preventDefault();
+      void uploadFilesToList(pasted, setPendingAttachments);
+    }
+  };
+
+  const handleThreadPaste = (e: React.ClipboardEvent) => {
+    const pasted = extractPastedFiles(e.clipboardData);
+    if (pasted.length > 0) {
+      e.preventDefault();
+      void uploadFilesToList(pasted, setThreadAttachments);
+    }
   };
 
   const publishChannelMessage = async (opts: {
@@ -558,6 +753,7 @@ export function ServerWorkspace({
     kanbanColumn?: string;
     folderPath?: string;
     attachments?: BlobManifest[];
+    extraTags?: string[];
   }) => {
     if (!activeChannel || !spaceState) return;
     if (!hasPermission(myChannelPerms, Permissions.SEND_MESSAGES)) {
@@ -581,14 +777,23 @@ export function ServerWorkspace({
 
     const threadId =
       opts.explicitThreadId ??
-      (opts.replyTo ? (opts.replyTo.threadId ?? opts.replyTo.entityId) : undefined);
+      (opts.replyTo
+        ? (opts.replyTo.threadId ?? opts.replyTo.entityId)
+        : undefined);
+
+    const tags = Array.from(
+      new Set([
+        ...extractHashtags(opts.text),
+        ...(opts.extraTags ?? []).map(normalizeTag).filter(Boolean),
+      ]),
+    );
 
     const payload: ChannelMessagePayload = {
       spaceId,
       channelId: activeChannel.id,
       author: pubkey,
       text: opts.text,
-      tags: extractHashtags(opts.text),
+      tags,
       ...(opts.title ? { title: opts.title } : {}),
       ...(opts.replyTo ? { replyTo: opts.replyTo.entityId } : {}),
       ...(threadId ? { threadId } : {}),
@@ -650,33 +855,50 @@ export function ServerWorkspace({
           ? composerFolder
           : undefined,
       attachments,
+      extraTags: selectedFilterTags,
     });
+    chatScroll.scrollToBottom("smooth");
   };
 
   const handleThreadReplySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!openThreadId || !threadReplyText.trim()) return;
+    if (!openThreadId) return;
     const text = threadReplyText.trim();
+    if (!text && threadAttachments.length === 0) return;
+    const effectiveText =
+      text || `Attached ${threadAttachments[0]!.name}`;
+    const attachments = threadAttachments;
     setThreadReplyText("");
+    setThreadAttachments([]);
     const rootMsg =
       channelMessages.find((m) => m.entityId === openThreadId) ?? null;
     await publishChannelMessage({
-      text,
+      text: effectiveText,
       replyTo: rootMsg,
       explicitThreadId: openThreadId,
+      attachments,
     });
+    threadScroll.scrollToBottom("smooth");
   };
 
-  const handleMoveKanbanCard = async (
+  const emitCardState = async (
     messageId: string,
-    nextColumn: string,
+    patch: Partial<ChannelCardStatePayload>,
   ) => {
     if (!activeChannel) return;
+    const existing = cardOverrides.get(messageId);
+    const msg = channelMessages.find((m) => m.entityId === messageId);
     const payload: ChannelCardStatePayload = {
       spaceId,
       channelId: activeChannel.id,
       messageId,
-      kanbanColumn: nextColumn,
+      kanbanColumn:
+        patch.kanbanColumn ??
+        existing?.kanbanColumn ??
+        msg?.kanbanColumn ??
+        kanbanCols[0],
+      folderPath: patch.folderPath ?? existing?.folderPath ?? msg?.folderPath,
+      tags: patch.tags ?? (msg ? getEffectiveTags(msg) : existing?.tags ?? []),
     };
 
     if (isPrivate && keyring) {
@@ -703,6 +925,62 @@ export function ServerWorkspace({
         entityId: `${spaceId}:${activeChannel.id}:${messageId}`,
       });
     }
+  };
+
+  const handleMoveKanbanCard = async (
+    messageId: string,
+    nextColumn: string,
+  ) => {
+    await emitCardState(messageId, { kanbanColumn: nextColumn });
+  };
+
+  const handleAddTagToCard = async (msg: UnifiedChannelMessage, rawTag: string) => {
+    const clean = normalizeTag(rawTag);
+    if (!clean) return;
+    const current = getEffectiveTags(msg);
+    if (current.includes(clean)) return;
+    await emitCardState(msg.entityId, { tags: [...current, clean] });
+  };
+
+  const handleRemoveTagFromCard = async (
+    msg: UnifiedChannelMessage,
+    tagToRemove: string,
+  ) => {
+    const current = getEffectiveTags(msg);
+    await emitCardState(msg.entityId, {
+      tags: current.filter((t) => t !== tagToRemove),
+    });
+  };
+
+  const saveKanbanColumns = async (nextCols: string[]) => {
+    if (!activeChannel || nextCols.length === 0) return;
+    const deduped = Array.from(new Set(nextCols.map((c) => c.trim()).filter(Boolean)));
+    if (deduped.length === 0) return;
+    setLocalCustomCols((prev) => ({ ...prev, [activeChannel.id]: deduped }));
+    if (hasPermission(myServerPerms, Permissions.MANAGE_CHANNELS)) {
+      await emitGovernance({
+        action: "channel.upsert",
+        spaceId,
+        channel: {
+          ...activeChannel,
+          kanbanColumns: deduped,
+        },
+      });
+    }
+  };
+
+  const handleAddKanbanColumn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = newColName.trim();
+    if (!clean || kanbanCols.includes(clean)) return;
+    setNewColName("");
+    setShowAddCol(false);
+    await saveKanbanColumns([...kanbanCols, clean]);
+  };
+
+  const handleDeleteKanbanColumn = async (colName: string) => {
+    if (kanbanCols.length <= 1) return;
+    await saveKanbanColumns(kanbanCols.filter((c) => c !== colName));
   };
 
   const handleCreateChannel = async (e: React.FormEvent) => {
@@ -763,12 +1041,6 @@ export function ServerWorkspace({
     });
   };
 
-  /**
-   * Re-seals the current server structure (genesis, roles, channels) under a freshly
-   * rotated epoch key so members joining WITHOUT pre-join message history (or remaining
-   * members after a kick) materialize the exact Server/Channels/Roles state while
-   * staying 100% cryptographically blind to earlier epoch messages!
-   */
   const checkpointGovernanceUnderNewEpoch = async (ring: EpochKeyRing) => {
     if (!spaceState) return;
     await sealGovernanceActionWithRing(ring, {
@@ -803,7 +1075,6 @@ export function ServerWorkspace({
       spaceId,
       targetPubkey: targetPk,
     });
-    // For Private Servers: rotate epoch key immediately & distribute ONLY to non-kicked members!
     if (isPrivate && keyring && privateRecord && spaceState) {
       keyring.rotate();
       await checkpointGovernanceUnderNewEpoch(keyring);
@@ -847,8 +1118,6 @@ export function ServerWorkspace({
     if (!spaceState) return;
     let ringSnapshot = keyring?.exportForMember(inviteIncludeHistory);
     if (isPrivate && keyring && !inviteIncludeHistory && privateRecord) {
-      // Rotate epoch before issuing no-history invite so new member CANNOT decrypt earlier messages,
-      // while checkpointing server structure (channels/roles) in the new epoch!
       keyring.rotate();
       await checkpointGovernanceUnderNewEpoch(keyring);
       const updatedRec: LocalPrivateSpaceRecord = {
@@ -897,31 +1166,9 @@ export function ServerWorkspace({
   const handleFor = (pk: string) =>
     `@${verifiedHandleByPubkey.get(pk) ?? pk.slice(0, 8)}`;
 
-  // Filesystem view files aggregation (must stay above early return!)
-  const channelFiles = useMemo(() => {
-    const out: {
-      folder: string;
-      manifest: BlobManifest;
-      message: UnifiedChannelMessage;
-    }[] = [];
-    for (const m of channelMessages) {
-      const folder = getEffectiveFolder(m);
-      for (const att of m.attachments ?? []) {
-        out.push({ folder, manifest: att, message: m });
-      }
-    }
-    return out;
-  }, [channelMessages, cardOverrides]);
-
-  const folderList = useMemo(() => {
-    const set = new Set<string>(["/"]);
-    for (const f of channelFiles) set.add(f.folder);
-    return Array.from(set).sort();
-  }, [channelFiles]);
-
   if (!spaceState) {
     return (
-      <div className="border border-zinc-800 bg-[#0e0e11] p-10 text-center space-y-2">
+      <div className="h-[calc(100vh-3.5rem)] w-full flex items-center justify-center bg-[#0e0e11]">
         <div className="font-mono text-xs text-zinc-400">
           Syncing server governance state ({spaceId}) from mesh peers…
         </div>
@@ -931,24 +1178,93 @@ export function ServerWorkspace({
 
   const textChannels = channels.filter((c) => c.kind === "text");
   const voiceChannels = channels.filter((c) => c.kind === "voice");
-  const kanbanCols = activeChannel?.kanbanColumns ?? DEFAULT_KANBAN_COLUMNS;
 
-  const openThreadRoot = openThreadId
-    ? (channelMessages.find((m) => m.entityId === openThreadId) ?? null)
-    : null;
-  const openThreadReplies = openThreadId
-    ? (repliesByThread.get(openThreadId) ?? [])
-    : [];
+  const renderCardTags = (
+    msg: UnifiedChannelMessage,
+    scope: string,
+  ) => {
+    const tags = getEffectiveTags(msg);
+    const editKey = `${scope}:${msg.entityId}`;
+    const isEditing = taggingCardId === editKey;
+    return (
+      <div className="flex flex-wrap items-center gap-1">
+        {tags.map((tag) => (
+          <span
+            key={tag}
+            className="inline-flex items-center gap-1 border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300"
+          >
+            <button
+              type="button"
+              onClick={() => toggleFilterTag(tag)}
+              className="hover:underline"
+              title={`Filter by #${tag}`}
+            >
+              #{tag}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleRemoveTagFromCard(msg, tag)}
+              className="text-emerald-400/60 hover:text-rose-300"
+              title={`Remove #${tag}`}
+            >
+              ×
+            </button>
+          </span>
+        ))}
+        {isEditing ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleAddTagToCard(msg, tagInputDraft);
+              setTagInputDraft("");
+              setTaggingCardId(null);
+            }}
+            className="inline-flex items-center gap-1"
+          >
+            <input
+              data-testid="input-card-tag"
+              autoFocus
+              type="text"
+              placeholder="tag..."
+              value={tagInputDraft}
+              onChange={(e) => setTagInputDraft(e.target.value)}
+              onBlur={() => {
+                if (tagInputDraft.trim()) {
+                  void handleAddTagToCard(msg, tagInputDraft);
+                }
+                setTagInputDraft("");
+                setTaggingCardId(null);
+              }}
+              className="w-20 border border-zinc-700 bg-[#09090b] px-1.5 py-0.5 font-mono text-[10px] text-zinc-100 focus:border-emerald-400 focus:outline-none"
+            />
+          </form>
+        ) : (
+          <button
+            type="button"
+            data-testid={`btn-add-tag-${scope}-${msg.entityId}`}
+            onClick={() => {
+              setTaggingCardId(editKey);
+              setTagInputDraft("");
+            }}
+            className="inline-flex items-center gap-0.5 border border-dashed border-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500 hover:border-zinc-600 hover:text-zinc-200"
+            title="Add tag (e.g. event, urgent, venue)"
+          >
+            <Tag className="h-2.5 w-2.5" /> +tag
+          </button>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div
       data-testid="server-workspace"
-      className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start"
+      className="h-[calc(100vh-3.5rem)] w-full flex overflow-hidden bg-[#0e0e11]"
     >
-      {/* CHANNEL SIDEBAR */}
-      <aside className="lg:col-span-3 border border-zinc-800 bg-[#0e0e11] flex flex-col">
+      {/* CHANNEL SIDEBAR — FULL VIEWPORT HEIGHT */}
+      <aside className="w-60 shrink-0 h-full border-r border-zinc-800 bg-[#0b0b0e] flex flex-col overflow-hidden">
         {/* Server Header */}
-        <div className="border-b border-zinc-800 p-4 space-y-2">
+        <div className="shrink-0 border-b border-zinc-800 px-4 py-3 space-y-1.5">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
@@ -979,19 +1295,18 @@ export function ServerWorkspace({
             </button>
           </div>
           {spaceState.description && (
-            <p className="text-[11px] text-zinc-500 leading-relaxed">
+            <p className="text-[11px] text-zinc-500 line-clamp-2">
               {spaceState.description}
             </p>
           )}
         </div>
 
-        {/* Channels List */}
-        <div className="p-2.5 space-y-4">
-          {/* Text / Multimodal Channels */}
-          <div className="space-y-1">
+        {/* Scrollable Channel List */}
+        <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-4">
+          <div className="space-y-0.5">
             <div className="flex items-center justify-between px-2 py-1">
               <span className="font-mono text-[10px] uppercase tracking-widest text-zinc-500">
-                Multimodal Channels
+                Channels
               </span>
               {hasPermission(myServerPerms, Permissions.MANAGE_CHANNELS) && (
                 <button
@@ -1015,6 +1330,7 @@ export function ServerWorkspace({
                   setSelectedChannelId(ch.id);
                   setOpenThreadId(null);
                   setReplyingTo(null);
+                  setSelectedFilterTags([]);
                 }}
                 className={`w-full flex items-center justify-between px-2.5 py-1.5 text-xs transition ${
                   activeChannel?.id === ch.id
@@ -1033,8 +1349,7 @@ export function ServerWorkspace({
             ))}
           </div>
 
-          {/* Voice & Stage Channels */}
-          <div className="space-y-1">
+          <div className="space-y-0.5">
             <div className="px-2 py-1 font-mono text-[10px] uppercase tracking-widest text-zinc-500">
               Voice &amp; Stages
             </div>
@@ -1070,7 +1385,6 @@ export function ServerWorkspace({
             ))}
           </div>
 
-          {/* Inline Create Channel Form */}
           {showCreateChannel && (
             <form
               onSubmit={handleCreateChannel}
@@ -1088,7 +1402,7 @@ export function ServerWorkspace({
                 onChange={(e) => setNewChName(e.target.value)}
                 className="w-full border border-zinc-800 bg-[#0e0e11] px-2.5 py-1.5 font-mono text-xs text-zinc-100"
               />
-              <div className="grid grid-cols-2 gap-1.5">
+              <div className="grid grid-cols-1 gap-1.5">
                 <select
                   data-testid="select-channel-kind"
                   value={newChKind}
@@ -1120,13 +1434,13 @@ export function ServerWorkspace({
                       onChange={(e) => setNewChAudience(e.target.checked)}
                       className="accent-emerald-400"
                     />
-                    Stage Audience
+                    Stage Audience Rebroadcast
                   </label>
                 )}
               </div>
               {newChKind === "text" && (
                 <label className="flex items-center justify-between font-mono text-[11px] text-zinc-400">
-                  <span>Slow mode (sec):</span>
+                  <span>Slow mode (s):</span>
                   <input
                     data-testid="input-channel-slowmode"
                     type="number"
@@ -1134,7 +1448,7 @@ export function ServerWorkspace({
                     max={3600}
                     value={newChSlow}
                     onChange={(e) => setNewChSlow(Number(e.target.value))}
-                    className="w-20 border border-zinc-800 bg-[#0e0e11] px-2 py-1 text-right text-zinc-100"
+                    className="w-16 border border-zinc-800 bg-[#0e0e11] px-2 py-1 text-right text-zinc-100"
                   />
                 </label>
               )}
@@ -1158,8 +1472,8 @@ export function ServerWorkspace({
           )}
         </div>
 
-        {/* Persistence Footer */}
-        <div className="border-t border-zinc-800 p-3 space-y-2 bg-[#09090b]">
+        {/* Pinned Persistence Footer */}
+        <div className="shrink-0 border-t border-zinc-800 p-2.5 bg-[#09090b]">
           <button
             type="button"
             data-testid="btn-open-server-persist"
@@ -1171,58 +1485,56 @@ export function ServerWorkspace({
           >
             <HardDrive className="h-3 w-3 text-emerald-400" />
             {isPinnedInBrowser
-              ? "Pinning Server in Browser · Seed 24/7"
-              : "Persist & Support This Server"}
+              ? "Pinning in Browser · Seed 24/7"
+              : "Persist & Support Server"}
           </button>
         </div>
       </aside>
 
-      {/* MAIN CHANNEL WORKSPACE */}
-      <main className="lg:col-span-9 space-y-4">
+      {/* MAIN FULL-VIEWPORT CHANNEL PANE */}
+      <main className="flex-1 min-w-0 h-full flex overflow-hidden">
         {!activeChannel ? (
-          <div className="border border-zinc-800 bg-[#0e0e11] p-10 text-center font-mono text-xs text-zinc-500">
+          <div className="flex-1 flex items-center justify-center font-mono text-xs text-zinc-500">
             No accessible channels in this server.
           </div>
         ) : activeChannel.kind === "voice" ? (
-          <StageRoomPanel
-            client={client}
-            roomId={`space-${spaceId}-${activeChannel.id}`}
-            title={`#${activeChannel.name} (${spaceState.name})`}
-            subtitle={
-              activeChannel.allowAudience
-                ? "Unified Voice & Stage · Non-whitelisted roles can join as rebroadcasting Audience"
-                : "Voice Channel · Permitted speakers mesh directly over WebRTC"
-            }
-            pubkey={pubkey}
-            displayName={displayName}
-            canSpeak={hasPermission(myChannelPerms, Permissions.SPEAK)}
-            canVideo={hasPermission(myChannelPerms, Permissions.VIDEO_STREAM)}
-            allowAudience={activeChannel.allowAudience}
-            isModerator={hasPermission(
-              myChannelPerms,
-              Permissions.STAGE_MODERATOR,
-            )}
-            profileMap={profileMap}
-            onPromoteSpeaker={(targetPk, speak) =>
-              void emitGovernance({
-                action: "stage.set_speaker",
-                spaceId,
-                channelId: activeChannel.id,
-                targetPubkey: targetPk,
-                canSpeak: speak,
-              })
-            }
-          />
+          <div className="flex-1 min-w-0 h-full overflow-y-auto p-5">
+            <StageRoomPanel
+              client={client}
+              roomId={`space-${spaceId}-${activeChannel.id}`}
+              title={`#${activeChannel.name} (${spaceState.name})`}
+              subtitle={
+                activeChannel.allowAudience
+                  ? "Unified Voice & Stage · Non-whitelisted roles can join as rebroadcasting Audience"
+                  : "Voice Channel · Permitted speakers mesh directly over WebRTC"
+              }
+              pubkey={pubkey}
+              displayName={displayName}
+              canSpeak={hasPermission(myChannelPerms, Permissions.SPEAK)}
+              canVideo={hasPermission(myChannelPerms, Permissions.VIDEO_STREAM)}
+              allowAudience={activeChannel.allowAudience}
+              isModerator={hasPermission(
+                myChannelPerms,
+                Permissions.STAGE_MODERATOR,
+              )}
+              profileMap={profileMap}
+              onPromoteSpeaker={(targetPk, speak) =>
+                void emitGovernance({
+                  action: "stage.set_speaker",
+                  spaceId,
+                  channelId: activeChannel.id,
+                  targetPubkey: targetPk,
+                  canSpeak: speak,
+                })
+              }
+            />
+          </div>
         ) : (
-          <div
-            className={`grid grid-cols-1 ${openThreadRoot ? "xl:grid-cols-12" : ""} gap-4`}
-          >
-            {/* Channel Stream Panel */}
-            <section
-              className={`${openThreadRoot ? "xl:col-span-7" : ""} border border-zinc-800 bg-[#0e0e11] flex flex-col`}
-            >
-              {/* Multimodal Header & View Switcher */}
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 px-4 py-3">
+          <>
+            {/* CHANNEL COLUMN (HEADER + FILTER BAR + SCROLLABLE VIEW + PINNED COMPOSER) */}
+            <section className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
+              {/* Top Multimodal Channel Bar */}
+              <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-4 py-2.5 bg-[#0b0b0e]">
                 <div className="flex items-center gap-2 min-w-0">
                   <Hash className="h-4 w-4 text-emerald-400 shrink-0" />
                   <h3 className="text-sm font-semibold text-zinc-100 truncate">
@@ -1246,7 +1558,7 @@ export function ServerWorkspace({
                   )}
                 </div>
 
-                {/* Multimodal View Mode Tabs: Chat | Forum | Kanban | Files */}
+                {/* Multimodal View Mode Switcher */}
                 <div className="flex flex-wrap items-center gap-2">
                   <div className="inline-flex border border-zinc-800 bg-[#09090b] p-0.5">
                     {(
@@ -1295,7 +1607,6 @@ export function ServerWorkspace({
                     ))}
                   </div>
 
-                  {/* Thread Visibility Toggle in Chat Mode */}
                   {activeViewMode === "chat" && (
                     <select
                       data-testid="select-thread-visibility"
@@ -1316,210 +1627,364 @@ export function ServerWorkspace({
                 </div>
               </div>
 
+              {/* FLEXIBLE TAG FILTER & KANBAN CONTROLS BAR */}
+              {(activeViewMode === "kanban" ||
+                activeViewMode === "forum" ||
+                channelTagCounts.length > 0) && (
+                <div
+                  data-testid="channel-tag-toolbar"
+                  className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-[#09090b] px-4 py-2"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <span className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wider text-zinc-500 mr-1">
+                      <Tag className="h-3 w-3 text-emerald-400" />
+                      Filter:
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="tag-filter-all"
+                      onClick={() => setSelectedFilterTags([])}
+                      className={`px-2 py-0.5 font-mono text-[10px] border transition ${
+                        selectedFilterTags.length === 0
+                          ? "bg-zinc-100 text-zinc-950 border-zinc-100 font-semibold"
+                          : "bg-[#0e0e11] text-zinc-400 border-zinc-800 hover:text-zinc-200"
+                      }`}
+                    >
+                      All ({rootMessages.length})
+                    </button>
+                    {channelTagCounts.map(([tag, count]) => {
+                      const active = selectedFilterTags.includes(tag);
+                      return (
+                        <button
+                          key={tag}
+                          type="button"
+                          data-testid={`tag-filter-${tag}`}
+                          onClick={() => toggleFilterTag(tag)}
+                          className={`px-2 py-0.5 font-mono text-[10px] border transition ${
+                            active
+                              ? "border-emerald-400 bg-emerald-500/20 text-emerald-300 font-semibold"
+                              : "bg-[#0e0e11] text-zinc-400 border-zinc-800 hover:border-zinc-600 hover:text-zinc-200"
+                          }`}
+                        >
+                          #{tag} ({count})
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 h-3 w-3 text-zinc-500" />
+                      <input
+                        data-testid="input-board-search"
+                        type="text"
+                        placeholder="Filter cards..."
+                        value={boardSearch}
+                        onChange={(e) => setBoardSearch(e.target.value)}
+                        className="w-36 border border-zinc-800 bg-[#0e0e11] pl-6 pr-2 py-1 font-mono text-[10px] text-zinc-200 placeholder:text-zinc-600 focus:border-zinc-500 focus:outline-none"
+                      />
+                    </div>
+
+                    {activeViewMode === "kanban" && (
+                      <>
+                        <select
+                          data-testid="select-kanban-sort"
+                          value={kanbanSort}
+                          onChange={(e) =>
+                            setKanbanSort(
+                              e.target.value as
+                                | "newest"
+                                | "oldest"
+                                | "replies"
+                                | "status",
+                            )
+                          }
+                          className="border border-zinc-800 bg-[#0e0e11] px-2 py-1 font-mono text-[10px] text-zinc-300"
+                        >
+                          <option value="newest">Sort: Newest</option>
+                          <option value="oldest">Sort: Oldest</option>
+                          <option value="replies">Sort: Most Active</option>
+                          <option value="status">Sort: By Status</option>
+                        </select>
+
+                        <button
+                          type="button"
+                          data-testid="btn-toggle-all-column"
+                          onClick={() => setShowAllColumn((v) => !v)}
+                          className={`px-2 py-1 font-mono text-[10px] border ${
+                            showAllColumn
+                              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                              : "border-zinc-800 bg-[#0e0e11] text-zinc-400"
+                          }`}
+                        >
+                          {showAllColumn ? "✓ All Column" : "+ All Column"}
+                        </button>
+
+                        {showAddCol ? (
+                          <form
+                            onSubmit={handleAddKanbanColumn}
+                            className="inline-flex items-center gap-1"
+                          >
+                            <input
+                              data-testid="input-new-kanban-col"
+                              autoFocus
+                              type="text"
+                              placeholder="Column name..."
+                              value={newColName}
+                              onChange={(e) => setNewColName(e.target.value)}
+                              className="w-28 border border-zinc-700 bg-[#0e0e11] px-2 py-1 font-mono text-[10px] text-zinc-100 focus:border-emerald-400 focus:outline-none"
+                            />
+                            <button
+                              type="submit"
+                              data-testid="btn-save-kanban-col"
+                              className="bg-zinc-100 px-2 py-1 font-mono text-[10px] font-semibold text-zinc-950"
+                            >
+                              Add
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setShowAddCol(false)}
+                              className="p-1 text-zinc-500 hover:text-zinc-200"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </form>
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid="btn-add-kanban-col"
+                            onClick={() => setShowAddCol(true)}
+                            className="inline-flex items-center gap-1 border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono text-[10px] text-zinc-200 hover:border-zinc-500"
+                          >
+                            <Plus className="h-3 w-3" /> Column
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {undecryptableEnvelopes > 0 && (
-                <div className="border-b border-zinc-800 bg-[#09090b] px-4 py-2 font-mono text-[11px] text-zinc-500">
+                <div className="shrink-0 border-b border-zinc-800 bg-[#09090b] px-4 py-1.5 font-mono text-[11px] text-zinc-500">
                   {undecryptableEnvelopes} encrypted envelope(s) from
                   pre-join/rotated epochs omitted (no key).
                 </div>
               )}
 
-              {/* VIEW 1: CHAT STREAM (with Automatic Inline Threads) */}
+              {/* VIEW 1: FULL-HEIGHT AUTO-SCROLLING CHAT STREAM */}
               {activeViewMode === "chat" && (
-                <div
-                  data-testid="channel-chat-view"
-                  className="flex-1 divide-y divide-zinc-800/80 max-h-[540px] overflow-y-auto"
-                >
-                  {visibleChatStream.length === 0 ? (
-                    <div className="p-10 text-center font-mono text-xs text-zinc-500">
-                      No messages in #{activeChannel.name} yet.
-                    </div>
-                  ) : (
-                    visibleChatStream.map((msg) => {
-                      const threadKey = msg.threadId ?? msg.entityId;
-                      const replies = repliesByThread.get(msg.entityId) ?? [];
-                      const joined = isThreadJoined(threadKey);
-                      const parentPreview = msg.threadId
-                        ? channelMessages.find(
-                            (p) => p.entityId === msg.threadId,
-                          )
-                        : null;
-                      const canModDelete =
-                        msg.pubkey === pubkey ||
-                        hasPermission(
-                          myChannelPerms,
-                          Permissions.MANAGE_MESSAGES,
-                        );
+                <div className="relative flex-1 min-h-0 flex flex-col">
+                  <div
+                    ref={chatScroll.containerRef}
+                    onScroll={chatScroll.onScroll}
+                    data-testid="channel-chat-view"
+                    className="flex-1 min-h-0 overflow-y-auto divide-y divide-zinc-800/70"
+                  >
+                    {visibleChatStream.length === 0 ? (
+                      <div className="h-full flex items-center justify-center p-10 font-mono text-xs text-zinc-500">
+                        No messages in #{activeChannel.name} yet.
+                      </div>
+                    ) : (
+                      visibleChatStream.map((msg) => {
+                        const threadKey = msg.threadId ?? msg.entityId;
+                        const replies = repliesByThread.get(msg.entityId) ?? [];
+                        const joined = isThreadJoined(threadKey);
+                        const parentPreview = msg.threadId
+                          ? channelMessages.find(
+                              (p) => p.entityId === msg.threadId,
+                            )
+                          : null;
+                        const canModDelete =
+                          msg.pubkey === pubkey ||
+                          hasPermission(
+                            myChannelPerms,
+                            Permissions.MANAGE_MESSAGES,
+                          );
 
-                      return (
-                        <article
-                          key={msg.entityId}
-                          data-testid="channel-message-card"
-                          data-is-thread-reply={msg.threadId ? "true" : "false"}
-                          className={`p-3.5 space-y-2 hover:bg-zinc-900/30 transition ${
-                            msg.threadId
-                              ? "pl-7 border-l-2 border-l-emerald-500/40 bg-[#09090b]/60"
-                              : ""
-                          }`}
-                        >
-                          {msg.threadId && (
-                            <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-emerald-400">
-                              <button
-                                type="button"
-                                onClick={() => setOpenThreadId(msg.threadId!)}
-                                className="truncate hover:underline text-left"
-                              >
-                                ↳ Thread:{" "}
-                                {parentPreview
-                                  ? parentPreview.title ||
-                                    parentPreview.text.slice(0, 50)
-                                  : msg.threadId.slice(0, 12)}
-                              </button>
-                              <button
-                                type="button"
-                                data-testid={`btn-toggle-thread-join-${threadKey}`}
-                                onClick={() => toggleThreadJoined(threadKey)}
-                                className="inline-flex items-center gap-1 text-zinc-500 hover:text-zinc-200 shrink-0"
-                                title="Toggle membership in this thread"
-                              >
-                                {joined ? (
-                                  <>
-                                    <Bell className="h-2.5 w-2.5 text-emerald-400" />{" "}
-                                    Member
-                                  </>
-                                ) : (
-                                  <>
-                                    <BellOff className="h-2.5 w-2.5" /> Muted
-                                  </>
-                                )}
-                              </button>
-                            </div>
-                          )}
-
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <AvatarBadge
-                                client={client}
-                                manifest={profileMap.get(msg.author)?.avatar}
-                                name={nameFor(msg.author)}
-                                size="sm"
-                              />
-                              <span className="text-xs font-semibold text-zinc-100 truncate">
-                                {nameFor(msg.author)}
-                              </span>
-                              <span className="font-mono text-[10px] text-zinc-500 truncate">
-                                {handleFor(msg.author)}
-                              </span>
-                              <span className="font-mono text-[10px] text-zinc-600">
-                                {formatRelativeTime(msg.createdAt)}
-                              </span>
-                            </div>
-
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <button
-                                type="button"
-                                data-testid="btn-reply-channel-msg"
-                                onClick={() => {
-                                  setReplyingTo(msg);
-                                  setOpenThreadId(threadKey);
-                                }}
-                                className="font-mono text-[10px] text-zinc-500 hover:text-emerald-400 px-1.5 py-0.5 border border-transparent hover:border-zinc-800"
-                              >
-                                Reply / Thread
-                              </button>
-                              {canModDelete && (
+                        return (
+                          <article
+                            key={msg.entityId}
+                            data-testid="channel-message-card"
+                            data-is-thread-reply={
+                              msg.threadId ? "true" : "false"
+                            }
+                            className={`px-5 py-3 space-y-2 hover:bg-zinc-900/30 transition ${
+                              msg.threadId
+                                ? "pl-9 border-l-2 border-l-emerald-500/40 bg-[#09090b]/60"
+                                : ""
+                            }`}
+                          >
+                            {msg.threadId && (
+                              <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-emerald-400">
                                 <button
                                   type="button"
-                                  data-testid="btn-mod-delete-msg"
-                                  onClick={() =>
-                                    void emitGovernance({
-                                      action: "message.moderate_delete",
-                                      spaceId,
-                                      messageId: msg.entityId,
-                                    })
-                                  }
-                                  className="text-zinc-600 hover:text-rose-400 p-0.5"
-                                  title="Delete message"
+                                  onClick={() => setOpenThreadId(msg.threadId!)}
+                                  className="truncate hover:underline text-left"
                                 >
-                                  <Trash2 className="h-3 w-3" />
+                                  ↳ Thread:{" "}
+                                  {parentPreview
+                                    ? parentPreview.title ||
+                                      parentPreview.text.slice(0, 60)
+                                    : msg.threadId.slice(0, 12)}
                                 </button>
-                              )}
-                            </div>
-                          </div>
+                                <button
+                                  type="button"
+                                  data-testid={`btn-toggle-thread-join-${threadKey}`}
+                                  onClick={() => toggleThreadJoined(threadKey)}
+                                  className="inline-flex items-center gap-1 text-zinc-500 hover:text-zinc-200 shrink-0"
+                                  title="Toggle membership in this thread"
+                                >
+                                  {joined ? (
+                                    <>
+                                      <Bell className="h-2.5 w-2.5 text-emerald-400" />{" "}
+                                      Member
+                                    </>
+                                  ) : (
+                                    <>
+                                      <BellOff className="h-2.5 w-2.5" /> Muted
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                            )}
 
-                          {msg.title && (
-                            <div className="text-xs font-semibold text-zinc-100">
-                              {msg.title}
-                            </div>
-                          )}
-                          <p className="text-[13px] text-zinc-200 whitespace-pre-wrap break-words leading-relaxed">
-                            {msg.text}
-                          </p>
-
-                          {msg.attachments && msg.attachments.length > 0 && (
-                            <div className="space-y-2">
-                              {msg.attachments.map((att) => (
-                                <PostAttachmentItem
-                                  key={att.hash}
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <AvatarBadge
                                   client={client}
-                                  manifest={att}
+                                  manifest={profileMap.get(msg.author)?.avatar}
+                                  name={nameFor(msg.author)}
+                                  size="sm"
                                 />
-                              ))}
-                            </div>
-                          )}
+                                <span className="text-xs font-semibold text-zinc-100 truncate">
+                                  {nameFor(msg.author)}
+                                </span>
+                                <span className="font-mono text-[10px] text-zinc-500 truncate">
+                                  {handleFor(msg.author)}
+                                </span>
+                                <span className="font-mono text-[10px] text-zinc-600">
+                                  {formatRelativeTime(msg.createdAt)}
+                                </span>
+                              </div>
 
-                          {!msg.threadId && replies.length > 0 && (
-                            <div className="flex items-center gap-2 pt-1">
-                              <button
-                                type="button"
-                                data-testid={`btn-open-thread-${msg.entityId}`}
-                                onClick={() => setOpenThreadId(msg.entityId)}
-                                className="inline-flex items-center gap-1.5 border border-zinc-800 bg-[#09090b] px-2.5 py-1 font-mono text-[10px] text-emerald-400 hover:border-zinc-600"
-                              >
-                                <MessageSquare className="h-3 w-3" />
-                                {replies.length} thread{" "}
-                                {replies.length === 1 ? "reply" : "replies"}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => toggleThreadJoined(msg.entityId)}
-                                className="font-mono text-[10px] text-zinc-500 hover:text-zinc-200"
-                              >
-                                {joined ? "Joined" : "Join Thread"}
-                              </button>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  data-testid="btn-reply-channel-msg"
+                                  onClick={() => {
+                                    setReplyingTo(msg);
+                                    setOpenThreadId(threadKey);
+                                  }}
+                                  className="font-mono text-[10px] text-zinc-500 hover:text-emerald-400 px-1.5 py-0.5 border border-transparent hover:border-zinc-800"
+                                >
+                                  Reply / Thread
+                                </button>
+                                {canModDelete && (
+                                  <button
+                                    type="button"
+                                    data-testid="btn-mod-delete-msg"
+                                    onClick={() =>
+                                      void emitGovernance({
+                                        action: "message.moderate_delete",
+                                        spaceId,
+                                        messageId: msg.entityId,
+                                      })
+                                    }
+                                    className="text-zinc-600 hover:text-rose-400 p-0.5"
+                                    title="Delete message"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                )}
+                              </div>
                             </div>
-                          )}
-                        </article>
-                      );
-                    })
+
+                            {msg.title && (
+                              <div className="text-xs font-semibold text-zinc-100">
+                                {msg.title}
+                              </div>
+                            )}
+                            <p className="text-[13.5px] text-zinc-200 whitespace-pre-wrap break-words leading-relaxed">
+                              {msg.text}
+                            </p>
+
+                            {msg.attachments && msg.attachments.length > 0 && (
+                              <div className="space-y-2 max-w-2xl">
+                                {msg.attachments.map((att) => (
+                                  <PostAttachmentItem
+                                    key={att.hash}
+                                    client={client}
+                                    manifest={att}
+                                  />
+                                ))}
+                              </div>
+                            )}
+
+                            {/* Inline tags + thread badge */}
+                            {!msg.threadId && (
+                              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                                {replies.length > 0 && (
+                                  <button
+                                    type="button"
+                                    data-testid={`btn-open-thread-${msg.entityId}`}
+                                    onClick={() => setOpenThreadId(msg.entityId)}
+                                    className="inline-flex items-center gap-1.5 border border-zinc-800 bg-[#09090b] px-2 py-0.5 font-mono text-[10px] text-emerald-400 hover:border-zinc-600"
+                                  >
+                                    <MessageSquare className="h-3 w-3" />
+                                    {replies.length} thread{" "}
+                                    {replies.length === 1 ? "reply" : "replies"}
+                                  </button>
+                                )}
+                                {renderCardTags(msg, "chat")}
+                              </div>
+                            )}
+                          </article>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  {chatScroll.showJumpToBottom && (
+                    <button
+                      type="button"
+                      data-testid="btn-jump-latest"
+                      onClick={() => chatScroll.scrollToBottom("smooth")}
+                      className="absolute bottom-3 right-5 inline-flex items-center gap-1.5 border border-zinc-700 bg-zinc-900/95 px-3 py-1.5 font-mono text-[11px] text-emerald-400 shadow-lg hover:bg-zinc-800 transition"
+                    >
+                      <ArrowDown className="h-3 w-3" /> Jump to Latest
+                    </button>
                   )}
                 </div>
               )}
 
-              {/* VIEW 2: FORUM VIEW (Same Event Stream!) */}
+              {/* VIEW 2: FULL-HEIGHT FORUM VIEW */}
               {activeViewMode === "forum" && (
                 <div
                   data-testid="channel-forum-view"
-                  className="p-4 grid grid-cols-1 md:grid-cols-2 gap-3 max-h-[540px] overflow-y-auto"
+                  className="flex-1 min-h-0 overflow-y-auto p-4 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 content-start"
                 >
-                  {rootMessages.length === 0 ? (
-                    <div className="md:col-span-2 p-8 text-center font-mono text-xs text-zinc-500">
-                      No forum topics yet. Create the first topic below.
+                  {filteredRootMessages.length === 0 ? (
+                    <div className="col-span-full p-10 text-center font-mono text-xs text-zinc-500">
+                      No matching forum topics yet.
                     </div>
                   ) : (
-                    rootMessages.map((topic) => {
+                    filteredRootMessages.map((topic) => {
                       const replies = repliesByThread.get(topic.entityId) ?? [];
                       const lastActivity =
                         replies[replies.length - 1]?.createdAt ??
                         topic.createdAt;
                       return (
-                        <button
+                        <div
                           key={topic.entityId}
-                          type="button"
                           data-testid="forum-topic-card"
-                          onClick={() => setOpenThreadId(topic.entityId)}
-                          className="text-left border border-zinc-800 bg-[#09090b] p-4 space-y-2.5 hover:border-zinc-600 transition flex flex-col justify-between"
+                          className="border border-zinc-800 bg-[#09090b] p-4 space-y-2.5 hover:border-zinc-600 transition flex flex-col justify-between"
                         >
-                          <div className="space-y-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setOpenThreadId(topic.entityId)}
+                            className="text-left space-y-1.5"
+                          >
                             <div className="flex items-center justify-between gap-2">
                               <span className="font-mono text-[10px] text-zinc-500">
                                 {nameFor(topic.author)} ·{" "}
@@ -1532,52 +1997,241 @@ export function ServerWorkspace({
                             <h4 className="text-sm font-semibold text-zinc-100 line-clamp-1">
                               {topic.title || topic.text.split("\n")[0]}
                             </h4>
-                            <p className="text-xs text-zinc-400 line-clamp-2 leading-relaxed">
+                            <p className="text-xs text-zinc-400 line-clamp-3 leading-relaxed">
                               {topic.text}
                             </p>
-                          </div>
+                          </button>
 
-                          <div className="flex items-center justify-between pt-2 border-t border-zinc-800/80 font-mono text-[10px] text-zinc-500">
-                            <span className="inline-flex items-center gap-1 text-emerald-400">
-                              <MessageSquare className="h-3 w-3" />
-                              {replies.length} replies
-                            </span>
-                            <span>
-                              active {formatRelativeTime(lastActivity)}
-                            </span>
+                          <div className="space-y-2 pt-2 border-t border-zinc-800/80">
+                            {renderCardTags(topic, "forum")}
+                            <div className="flex items-center justify-between font-mono text-[10px] text-zinc-500">
+                              <span className="inline-flex items-center gap-1 text-emerald-400">
+                                <MessageSquare className="h-3 w-3" />
+                                {replies.length} replies
+                              </span>
+                              <span>
+                                active {formatRelativeTime(lastActivity)}
+                              </span>
+                            </div>
                           </div>
-                        </button>
+                        </div>
                       );
                     })
                   )}
                 </div>
               )}
 
-              {/* VIEW 3: KANBAN VIEW (Same Event Stream!) */}
+              {/* VIEW 3: FULL-HEIGHT CUSTOMIZABLE + COLLAPSIBLE KANBAN BOARD */}
               {activeViewMode === "kanban" && (
                 <div
                   data-testid="channel-kanban-view"
-                  className="p-4 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 overflow-x-auto max-h-[540px]"
+                  className="flex-1 min-h-0 overflow-x-auto overflow-y-hidden p-4 flex gap-3 items-stretch"
                 >
+                  {/* "ALL" OVERVIEW COLUMN (Collapsible — shows every matching message/thread) */}
+                  {showAllColumn &&
+                    (() => {
+                      const isCollapsed = Boolean(collapsedCols["__ALL__"]);
+                      return isCollapsed ? (
+                        <button
+                          type="button"
+                          data-testid="kanban-col-__ALL__-collapsed"
+                          onClick={() =>
+                            setCollapsedCols((prev) => ({
+                              ...prev,
+                              __ALL__: false,
+                            }))
+                          }
+                          className="w-10 shrink-0 border border-zinc-800 bg-[#09090b] flex flex-col items-center py-3 gap-3 hover:border-zinc-600 transition"
+                          title="Expand All Messages column"
+                        >
+                          <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
+                          <span className="font-mono text-[10px] text-emerald-400">
+                            {filteredRootMessages.length}
+                          </span>
+                          <span
+                            className="font-mono text-[10px] uppercase tracking-widest text-zinc-400"
+                            style={{ writingMode: "vertical-rl" }}
+                          >
+                            All
+                          </span>
+                        </button>
+                      ) : (
+                        <div
+                          data-testid="kanban-col-All"
+                          className="w-72 shrink-0 border border-emerald-500/20 bg-[#09090b] flex flex-col overflow-hidden"
+                        >
+                          <div className="shrink-0 flex items-center justify-between border-b border-zinc-800 px-3 py-2 bg-[#0b0b0e]">
+                            <span className="font-mono text-[10px] uppercase tracking-wider text-emerald-400 font-semibold">
+                              All ({filteredRootMessages.length})
+                            </span>
+                            <button
+                              type="button"
+                              data-testid="btn-collapse-col-All"
+                              onClick={() =>
+                                setCollapsedCols((prev) => ({
+                                  ...prev,
+                                  __ALL__: true,
+                                }))
+                              }
+                              className="p-0.5 text-zinc-500 hover:text-zinc-200"
+                              title="Collapse All column"
+                            >
+                              <ChevronLeft className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                          <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
+                            {filteredRootMessages.map((card) => {
+                              const replies =
+                                repliesByThread.get(card.entityId) ?? [];
+                              const colName = getEffectiveColumn(card);
+                              return (
+                                <div
+                                  key={`all-${card.entityId}`}
+                                  draggable
+                                  onDragStart={() =>
+                                    setDraggedCardId(card.entityId)
+                                  }
+                                  onDragEnd={() => setDraggedCardId(null)}
+                                  className="border border-zinc-800 bg-[#0e0e11] p-2.5 space-y-2 cursor-grab active:cursor-grabbing hover:border-zinc-700 transition"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => setOpenThreadId(card.entityId)}
+                                    className="text-left w-full space-y-1"
+                                  >
+                                    <div className="text-xs font-medium text-zinc-100 line-clamp-2">
+                                      {card.title || card.text}
+                                    </div>
+                                    <div className="font-mono text-[10px] text-zinc-500">
+                                      {nameFor(card.author)} · {replies.length}{" "}
+                                      replies
+                                    </div>
+                                  </button>
+                                  {renderCardTags(card, "all")}
+                                  <div className="flex items-center justify-between pt-1 border-t border-zinc-800/80">
+                                    <span className="font-mono text-[9px] text-zinc-500">
+                                      STATUS
+                                    </span>
+                                    <select
+                                      value={colName}
+                                      onChange={(e) =>
+                                        void handleMoveKanbanCard(
+                                          card.entityId,
+                                          e.target.value,
+                                        )
+                                      }
+                                      className="border border-zinc-800 bg-[#09090b] px-1.5 py-0.5 font-mono text-[10px] text-emerald-300"
+                                    >
+                                      {kanbanCols.map((c) => (
+                                        <option key={c} value={c}>
+                                          {c}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                  {/* CUSTOMIZABLE STATUS COLUMNS (Collapsible + Drag & Drop!) */}
                   {kanbanCols.map((col, colIdx) => {
-                    const cards = rootMessages.filter(
+                    const cards = filteredRootMessages.filter(
                       (m) => getEffectiveColumn(m) === col,
                     );
+                    const isCollapsed = Boolean(collapsedCols[col]);
+
+                    if (isCollapsed) {
+                      return (
+                        <button
+                          key={col}
+                          type="button"
+                          data-testid={`kanban-col-${col}-collapsed`}
+                          onClick={() =>
+                            setCollapsedCols((prev) => ({
+                              ...prev,
+                              [col]: false,
+                            }))
+                          }
+                          onDragOver={(e) => e.preventDefault()}
+                          onDrop={() => {
+                            if (draggedCardId) {
+                              void handleMoveKanbanCard(draggedCardId, col);
+                              setDraggedCardId(null);
+                            }
+                          }}
+                          className="w-10 shrink-0 border border-zinc-800 bg-[#09090b] flex flex-col items-center py-3 gap-3 hover:border-zinc-600 transition"
+                          title={`Expand ${col}`}
+                        >
+                          <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
+                          <span className="font-mono text-[10px] text-zinc-300">
+                            {cards.length}
+                          </span>
+                          <span
+                            className="font-mono text-[10px] uppercase tracking-widest text-zinc-400"
+                            style={{ writingMode: "vertical-rl" }}
+                          >
+                            {col}
+                          </span>
+                        </button>
+                      );
+                    }
+
                     return (
                       <div
                         key={col}
                         data-testid={`kanban-col-${col}`}
-                        className="border border-zinc-800 bg-[#09090b] flex flex-col min-h-[240px]"
+                        onDragOver={(e) => e.preventDefault()}
+                        onDrop={() => {
+                          if (draggedCardId) {
+                            void handleMoveKanbanCard(draggedCardId, col);
+                            setDraggedCardId(null);
+                          }
+                        }}
+                        className="w-72 shrink-0 border border-zinc-800 bg-[#09090b] flex flex-col overflow-hidden"
                       >
-                        <div className="flex items-center justify-between border-b border-zinc-800 px-3 py-2">
-                          <span className="font-mono text-[10px] uppercase tracking-wider text-zinc-300 font-semibold">
-                            {col}
+                        <div className="shrink-0 flex items-center justify-between gap-2 border-b border-zinc-800 px-3 py-2 bg-[#0b0b0e]">
+                          <span className="font-mono text-[10px] uppercase tracking-wider text-zinc-200 font-semibold truncate">
+                            {col}{" "}
+                            <span className="text-zinc-500">
+                              ({cards.length})
+                            </span>
                           </span>
-                          <span className="font-mono text-[10px] text-zinc-500">
-                            {cards.length}
-                          </span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              data-testid={`btn-collapse-col-${col}`}
+                              onClick={() =>
+                                setCollapsedCols((prev) => ({
+                                  ...prev,
+                                  [col]: true,
+                                }))
+                              }
+                              className="p-0.5 text-zinc-500 hover:text-zinc-200"
+                              title={`Collapse ${col}`}
+                            >
+                              <ChevronLeft className="h-3.5 w-3.5" />
+                            </button>
+                            {kanbanCols.length > 1 && (
+                              <button
+                                type="button"
+                                data-testid={`btn-delete-col-${col}`}
+                                onClick={() =>
+                                  void handleDeleteKanbanColumn(col)
+                                }
+                                className="p-0.5 text-zinc-600 hover:text-rose-400"
+                                title={`Remove column ${col}`}
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            )}
+                          </div>
                         </div>
-                        <div className="p-2 space-y-2 flex-1">
+
+                        <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
                           {cards.map((card) => {
                             const replies =
                               repliesByThread.get(card.entityId) ?? [];
@@ -1585,7 +2239,12 @@ export function ServerWorkspace({
                               <div
                                 key={card.entityId}
                                 data-testid="kanban-card"
-                                className="border border-zinc-800 bg-[#0e0e11] p-2.5 space-y-2"
+                                draggable
+                                onDragStart={() =>
+                                  setDraggedCardId(card.entityId)
+                                }
+                                onDragEnd={() => setDraggedCardId(null)}
+                                className="border border-zinc-800 bg-[#0e0e11] p-2.5 space-y-2 cursor-grab active:cursor-grabbing hover:border-zinc-700 transition"
                               >
                                 <button
                                   type="button"
@@ -1597,9 +2256,10 @@ export function ServerWorkspace({
                                   </div>
                                   <div className="font-mono text-[10px] text-zinc-500">
                                     {nameFor(card.author)} · {replies.length}{" "}
-                                    comments
+                                    replies
                                   </div>
                                 </button>
+                                {renderCardTags(card, `col-${col}`)}
                                 <div className="flex items-center justify-between pt-1 border-t border-zinc-800/80">
                                   <button
                                     type="button"
@@ -1641,11 +2301,11 @@ export function ServerWorkspace({
                 </div>
               )}
 
-              {/* VIEW 4: FILESYSTEM VIEW (Same Event Stream!) */}
+              {/* VIEW 4: FULL-HEIGHT FILESYSTEM VIEW */}
               {activeViewMode === "files" && (
                 <div
                   data-testid="channel-files-view"
-                  className="p-4 space-y-4 max-h-[540px] overflow-y-auto"
+                  className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4"
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
@@ -1676,13 +2336,13 @@ export function ServerWorkspace({
                   </div>
 
                   {channelFiles.length === 0 ? (
-                    <div className="border border-dashed border-zinc-800 bg-[#09090b] p-8 text-center font-mono text-xs text-zinc-500">
-                      No files uploaded to #{activeChannel.name} yet. Attach
-                      images, videos, or documents below to populate this
-                      decentralized filesystem.
+                    <div className="border border-dashed border-zinc-800 bg-[#09090b] p-10 text-center font-mono text-xs text-zinc-500">
+                      No files uploaded to #{activeChannel.name} yet. Paste an
+                      image or attach files below to populate this decentralized
+                      filesystem.
                     </div>
                   ) : (
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
                       {channelFiles
                         .filter(
                           (f) =>
@@ -1717,7 +2377,7 @@ export function ServerWorkspace({
 
               {/* Typing Indicator */}
               {Object.keys(typingPeers).length > 0 && (
-                <div className="px-4 py-1 font-mono text-[10px] text-emerald-400 border-t border-zinc-800/80 bg-[#09090b]">
+                <div className="shrink-0 px-4 py-1 font-mono text-[10px] text-emerald-400 border-t border-zinc-800/80 bg-[#09090b]">
                   {Object.keys(typingPeers)
                     .map((pk) => nameFor(pk))
                     .join(", ")}{" "}
@@ -1725,10 +2385,10 @@ export function ServerWorkspace({
                 </div>
               )}
 
-              {/* Multimodal Composer */}
+              {/* PINNED BOTTOM COMPOSER (with Paste-to-Upload Images!) */}
               <form
                 onSubmit={handleComposerSubmit}
-                className="border-t border-zinc-800 p-3 space-y-2 bg-[#09090b]"
+                className="shrink-0 border-t border-zinc-800 p-3 space-y-2 bg-[#09090b]"
               >
                 {replyingTo && (
                   <div className="flex items-center justify-between border border-zinc-800 bg-[#0e0e11] px-2.5 py-1 font-mono text-[11px] text-zinc-400">
@@ -1755,7 +2415,7 @@ export function ServerWorkspace({
                       placeholder={
                         activeViewMode === "forum"
                           ? "Topic title..."
-                          : "Task / card title..."
+                          : "Task / event title..."
                       }
                       value={composerTitle}
                       onChange={(e) => setComposerTitle(e.target.value)}
@@ -1763,7 +2423,11 @@ export function ServerWorkspace({
                     />
                     {activeViewMode === "kanban" && (
                       <select
-                        value={composerColumn}
+                        value={
+                          kanbanCols.includes(composerColumn)
+                            ? composerColumn
+                            : kanbanCols[0]
+                        }
                         onChange={(e) => setComposerColumn(e.target.value)}
                         className="border border-zinc-800 bg-[#0e0e11] px-2 py-1.5 font-mono text-xs text-zinc-200"
                       >
@@ -1791,7 +2455,10 @@ export function ServerWorkspace({
                 )}
 
                 {pendingAttachments.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
+                  <div
+                    data-testid="channel-pending-attachments"
+                    className="flex flex-wrap gap-1.5"
+                  >
                     {pendingAttachments.map((att) => (
                       <span
                         key={att.hash}
@@ -1842,7 +2509,7 @@ export function ServerWorkspace({
                     className="border border-zinc-700 bg-zinc-900 p-2 text-zinc-300 hover:border-zinc-500 disabled:opacity-30"
                     title={
                       hasPermission(myChannelPerms, Permissions.ATTACH_FILES)
-                        ? "Attach image, video, or file"
+                        ? "Attach image, video, or file (or Ctrl+V paste image)"
                         : "Missing ATTACH_FILES permission"
                     }
                   >
@@ -1859,9 +2526,10 @@ export function ServerWorkspace({
                         ? "You do not have permission to post in this channel"
                         : slowModeRemainingSec > 0
                           ? `Slow mode active (${slowModeRemainingSec}s remaining)...`
-                          : `Message #${activeChannel.name}...`
+                          : `Message #${activeChannel.name} (Ctrl+V to paste images, #tags to categorize)...`
                     }
                     value={composerText}
+                    onPaste={handleComposerPaste}
                     onChange={(e) => {
                       setComposerText(e.target.value);
                       client.publishEphemeral(
@@ -1891,13 +2559,13 @@ export function ServerWorkspace({
               </form>
             </section>
 
-            {/* THREAD DRAWER */}
+            {/* FULL-HEIGHT THREAD DRAWER WITH AUTO-SCROLL & IMAGE PASTE */}
             {openThreadRoot && (
               <aside
                 data-testid="thread-drawer"
-                className="xl:col-span-5 border border-zinc-800 bg-[#0e0e11] flex flex-col"
+                className="w-full sm:w-[360px] xl:w-[420px] shrink-0 h-full border-l border-zinc-800 bg-[#0b0b0e] flex flex-col overflow-hidden"
               >
-                <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
+                <div className="shrink-0 flex items-center justify-between border-b border-zinc-800 px-4 py-3">
                   <div className="min-w-0">
                     <div className="font-mono text-[10px] uppercase tracking-wider text-emerald-400">
                       Thread
@@ -1940,8 +2608,8 @@ export function ServerWorkspace({
                   </div>
                 </div>
 
-                {/* Root Message */}
-                <div className="p-3.5 border-b border-zinc-800 bg-[#09090b] space-y-1.5">
+                {/* Root Message + Tags */}
+                <div className="shrink-0 p-3.5 border-b border-zinc-800 bg-[#09090b] space-y-2">
                   <div className="font-mono text-[10px] text-zinc-500">
                     {nameFor(openThreadRoot.author)} ·{" "}
                     {formatRelativeTime(openThreadRoot.createdAt)}
@@ -1949,10 +2617,15 @@ export function ServerWorkspace({
                   <p className="text-xs text-zinc-200 whitespace-pre-wrap">
                     {openThreadRoot.text}
                   </p>
+                  {renderCardTags(openThreadRoot, "thread")}
                 </div>
 
-                {/* Thread Replies */}
-                <div className="flex-1 divide-y divide-zinc-800/80 max-h-[360px] overflow-y-auto">
+                {/* Auto-Scrolling Thread Replies */}
+                <div
+                  ref={threadScroll.containerRef}
+                  onScroll={threadScroll.onScroll}
+                  className="flex-1 min-h-0 overflow-y-auto divide-y divide-zinc-800/70"
+                >
                   {openThreadReplies.length === 0 ? (
                     <div className="p-6 text-center font-mono text-[11px] text-zinc-500">
                       No replies in this thread yet.
@@ -1962,7 +2635,7 @@ export function ServerWorkspace({
                       <div
                         key={r.entityId}
                         data-testid="thread-drawer-reply"
-                        className="p-3 space-y-1"
+                        className="p-3.5 space-y-1.5"
                       >
                         <div className="flex items-center gap-2 font-mono text-[10px] text-zinc-500">
                           <span className="text-zinc-200 font-sans font-semibold text-xs">
@@ -1973,36 +2646,99 @@ export function ServerWorkspace({
                         <p className="text-xs text-zinc-300 whitespace-pre-wrap">
                           {r.text}
                         </p>
+                        {r.attachments && r.attachments.length > 0 && (
+                          <div className="space-y-1.5">
+                            {r.attachments.map((att) => (
+                              <PostAttachmentItem
+                                key={att.hash}
+                                client={client}
+                                manifest={att}
+                              />
+                            ))}
+                          </div>
+                        )}
                       </div>
                     ))
                   )}
                 </div>
 
-                {/* Thread Reply Composer */}
+                {/* Pinned Thread Reply Composer (with Image Paste!) */}
                 <form
                   onSubmit={handleThreadReplySubmit}
-                  className="border-t border-zinc-800 p-2.5 flex gap-2 bg-[#09090b]"
+                  className="shrink-0 border-t border-zinc-800 p-2.5 space-y-1.5 bg-[#09090b]"
                 >
-                  <input
-                    data-testid="input-thread-reply"
-                    type="text"
-                    placeholder="Reply in thread..."
-                    value={threadReplyText}
-                    onChange={(e) => setThreadReplyText(e.target.value)}
-                    className="flex-1 border border-zinc-800 bg-[#0e0e11] px-2.5 py-1.5 text-xs text-zinc-100 focus:border-zinc-500 focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    data-testid="btn-send-thread-reply"
-                    disabled={!threadReplyText.trim()}
-                    className="bg-zinc-100 px-3 py-1.5 font-mono text-xs font-semibold text-zinc-950 disabled:opacity-40"
-                  >
-                    Reply
-                  </button>
+                  {threadAttachments.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {threadAttachments.map((att) => (
+                        <span
+                          key={att.hash}
+                          className="inline-flex items-center gap-1 border border-zinc-800 bg-[#0e0e11] px-2 py-0.5 font-mono text-[10px] text-zinc-300"
+                        >
+                          <Paperclip className="h-2.5 w-2.5 text-emerald-400" />
+                          {att.name}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setThreadAttachments((p) =>
+                                p.filter((x) => x.hash !== att.hash),
+                              )
+                            }
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex gap-1.5">
+                    <input
+                      ref={threadFileRef}
+                      type="file"
+                      multiple
+                      onChange={(e) => {
+                        if (e.target.files?.length) {
+                          void uploadFilesToList(
+                            Array.from(e.target.files),
+                            setThreadAttachments,
+                          );
+                          e.target.value = "";
+                        }
+                      }}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => threadFileRef.current?.click()}
+                      className="border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-zinc-300 hover:border-zinc-500"
+                      title="Attach or paste image"
+                    >
+                      <ImagePlus className="h-3.5 w-3.5 text-emerald-400" />
+                    </button>
+                    <input
+                      data-testid="input-thread-reply"
+                      type="text"
+                      placeholder="Reply in thread (Ctrl+V pastes image)..."
+                      value={threadReplyText}
+                      onPaste={handleThreadPaste}
+                      onChange={(e) => setThreadReplyText(e.target.value)}
+                      className="flex-1 border border-zinc-800 bg-[#0e0e11] px-2.5 py-1.5 text-xs text-zinc-100 focus:border-zinc-500 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      data-testid="btn-send-thread-reply"
+                      disabled={
+                        !threadReplyText.trim() &&
+                        threadAttachments.length === 0
+                      }
+                      className="bg-zinc-100 px-3 py-1.5 font-mono text-xs font-semibold text-zinc-950 disabled:opacity-40"
+                    >
+                      Reply
+                    </button>
+                  </div>
                 </form>
               </aside>
             )}
-          </div>
+          </>
         )}
       </main>
 
@@ -2030,7 +2766,6 @@ export function ServerWorkspace({
               </button>
             </div>
 
-            {/* Settings Tabs */}
             <div className="flex flex-wrap border-b border-zinc-800 bg-[#09090b] px-4">
               {(
                 [
@@ -2059,7 +2794,6 @@ export function ServerWorkspace({
             </div>
 
             <div className="flex-1 overflow-y-auto p-5 space-y-5">
-              {/* TAB 1: ROLES & PERMISSIONS */}
               {settingsTab === "roles" && (
                 <div className="space-y-4">
                   {hasPermission(myServerPerms, Permissions.MANAGE_ROLES) && (
@@ -2198,7 +2932,6 @@ export function ServerWorkspace({
                 </div>
               )}
 
-              {/* TAB 2: CHANNELS & SLOW MODE */}
               {settingsTab === "channels" && (
                 <div className="space-y-3">
                   {Object.values(spaceState.channels).map((ch) => (
@@ -2291,7 +3024,6 @@ export function ServerWorkspace({
                 </div>
               )}
 
-              {/* TAB 3: MEMBERS & MODERATION */}
               {settingsTab === "members" && (
                 <div className="space-y-2.5">
                   {Object.values(spaceState.members).map((m) => (
@@ -2398,7 +3130,6 @@ export function ServerWorkspace({
                 </div>
               )}
 
-              {/* TAB 4: INVITES */}
               {settingsTab === "invites" && (
                 <div className="space-y-4">
                   <p className="text-xs text-zinc-400 leading-relaxed">
@@ -2427,7 +3158,7 @@ export function ServerWorkspace({
                     <button
                       type="button"
                       data-testid="btn-generate-invite"
-                      onClick={handleGenerateInvite}
+                      onClick={() => void handleGenerateInvite()}
                       className="inline-flex items-center gap-1.5 bg-zinc-100 px-4 py-2 font-mono text-xs font-semibold text-zinc-950 hover:bg-white"
                     >
                       <KeyRound className="h-3.5 w-3.5" /> Generate Invite Token
@@ -2463,7 +3194,6 @@ export function ServerWorkspace({
                 </div>
               )}
 
-              {/* TAB 5: CAUSAL AUDIT LOG */}
               {settingsTab === "audit" && (
                 <div data-testid="server-audit-log" className="space-y-1.5">
                   {[...spaceState.auditLog].reverse().map((entry) => (
@@ -2486,7 +3216,6 @@ export function ServerWorkspace({
                 </div>
               )}
 
-              {/* TAB 6: PERSIST & SUPPORT THIS SERVER */}
               {settingsTab === "persist" && (
                 <div data-testid="server-persist-panel" className="space-y-4">
                   <div className="border border-zinc-800 bg-[#09090b] p-4 space-y-2">
@@ -2564,7 +3293,9 @@ export function ServerWorkspace({
                         </pre>
                         <button
                           type="button"
-                          onClick={() => copyValue("quick-space", quickSpaceCmd)}
+                          onClick={() =>
+                            copyValue("quick-space", quickSpaceCmd)
+                          }
                           className="absolute top-2.5 right-2.5 border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono text-[10px] text-zinc-200"
                         >
                           {copiedText === "quick-space" ? "Copied" : "Copy"}

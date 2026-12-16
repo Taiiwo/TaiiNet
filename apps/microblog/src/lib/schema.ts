@@ -95,6 +95,7 @@ export interface ChannelCardStatePayload {
   messageId: string;
   kanbanColumn?: string;
   folderPath?: string;
+  tags?: string[];
   pinned?: boolean;
   defaultViewOverride?: ChannelViewMode;
 }

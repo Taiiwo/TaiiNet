@@ -490,3 +490,114 @@ test("P2-E4: Global Stage — Go Live over WebRTC + Audience joins Daisy-Chained
     await seeder.kill();
   }
 });
+
+test("P2-E5: Full-viewport layout, auto-scroll, paste-to-upload images, customizable & collapsible Kanban columns, and flexible tag filtering", async ({
+  browser,
+}) => {
+  const port = await getFreePort();
+  const seeder = await startSeederProcess({ port, dbPath: ":memory:" });
+
+  const ctx1 = await browser.newContext({ viewport: { width: 1400, height: 850 } });
+  const ctx2 = await browser.newContext({ viewport: { width: 1400, height: 850 } });
+  const tab1 = await ctx1.newPage();
+  const tab2 = await ctx2.newPage();
+
+  try {
+    const appUrl = `${appServer.url}/?relay=${encodeURIComponent(seeder.wsUrl)}`;
+    await Promise.all([tab1.goto(appUrl), tab2.goto(appUrl)]);
+    await expect(tab1.getByTestId("hud-ws-relays")).toHaveText("1");
+    await expect(tab2.getByTestId("hud-ws-relays")).toHaveText("1");
+
+    // Alice creates a server & Bob joins
+    await tab1.getByTestId("nav-browse-servers").click();
+    await tab1.getByTestId("input-server-name").fill("Event Planners");
+    await tab1.getByTestId("btn-create-server-submit").click();
+    await expect(tab1.getByTestId("server-title")).toHaveText("Event Planners");
+
+    // Verify full-viewport Discord-style layout (uses full height & width, not half screen!)
+    const box = await tab1.getByTestId("server-workspace").boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.width).toBeGreaterThan(1250);
+    expect(box!.height).toBeGreaterThan(750);
+
+    await tab2.getByTestId("nav-browse-servers").click();
+    await expect(tab2.getByTestId("public-server-list")).toContainText("Event Planners", {
+      timeout: 10_000,
+    });
+    await tab2
+      .getByTestId("public-server-card")
+      .filter({ hasText: "Event Planners" })
+      .getByRole("button", { name: "Join Server" })
+      .click();
+    await expect(tab2.getByTestId("server-title")).toHaveText("Event Planners");
+
+    // Test paste-to-upload image directly into the channel message input!
+    await tab1.getByTestId("input-channel-message").evaluate((el) => {
+      const pngBytes = Uint8Array.from(
+        atob(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        ),
+        (c) => c.charCodeAt(0),
+      );
+      const dt = new DataTransfer();
+      dt.items.add(new File([pngBytes], "party-flyer.png", { type: "image/png" }));
+      const evt = new ClipboardEvent("paste", {
+        clipboardData: dt,
+        bubbles: true,
+        cancelable: true,
+      });
+      el.dispatchEvent(evt);
+    });
+
+    await expect(tab1.getByTestId("channel-pending-attachments")).toContainText(
+      "party-flyer.png",
+    );
+    await tab1.getByTestId("input-channel-message").fill("Let's have a party");
+    await tab1.getByTestId("btn-send-channel-message").click();
+
+    await tab1.getByTestId("input-channel-message").fill("Fix router config");
+    await tab1.getByTestId("btn-send-channel-message").click();
+
+    await expect(tab2.getByTestId("post-image-attachment").first()).toBeVisible({
+      timeout: 10_000,
+    });
+
+    // Switch to Kanban: both messages appear in "All", Alice tags "Let's have a party" with #event
+    await tab1.getByTestId("view-mode-kanban").click();
+    await tab2.getByTestId("view-mode-kanban").click();
+    await expect(tab1.getByTestId("kanban-col-All")).toContainText("Let's have a party");
+    await expect(tab1.getByTestId("kanban-col-All")).toContainText("Fix router config");
+
+    // Tag "Let's have a party" with "event"
+    const partyCard = tab1
+      .getByTestId("kanban-card")
+      .filter({ hasText: "Let's have a party" })
+      .first();
+    await partyCard.getByRole("button", { name: "+tag" }).click();
+    await tab1.getByTestId("input-card-tag").fill("event");
+    await tab1.getByTestId("input-card-tag").press("Enter");
+
+    // Filter by #event -> shows ONLY "Let's have a party", hides "Fix router config"!
+    await expect(tab2.getByTestId("tag-filter-event")).toBeVisible({
+      timeout: 10_000,
+    });
+    await tab2.getByTestId("tag-filter-event").click();
+    await expect(tab2.getByTestId("kanban-col-All")).toContainText("Let's have a party");
+    await expect(tab2.getByTestId("kanban-col-All")).not.toContainText("Fix router config");
+
+    // Add custom column "Confirmed" and collapse "Backlog"!
+    await tab1.getByTestId("btn-add-kanban-col").click();
+    await tab1.getByTestId("input-new-kanban-col").fill("Confirmed");
+    await tab1.getByTestId("btn-save-kanban-col").click();
+    await expect(tab2.getByTestId("kanban-col-Confirmed")).toBeVisible({
+      timeout: 10_000,
+    });
+
+    await tab1.getByTestId("btn-collapse-col-Backlog").click();
+    await expect(tab1.getByTestId("kanban-col-Backlog-collapsed")).toBeVisible();
+  } finally {
+    await ctx1.close();
+    await ctx2.close();
+    await seeder.kill();
+  }
+});

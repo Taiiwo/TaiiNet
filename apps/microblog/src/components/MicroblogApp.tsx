@@ -62,7 +62,7 @@ import { MessagesPanel } from "@/components/MessagesPanel";
 import { ServerWorkspace } from "@/components/ServerWorkspace";
 import { SkillsPanel } from "@/components/SkillsPanel";
 import { SocialImportModal } from "@/components/SocialImportModal";
-import { compressAvatarFile } from "@/lib/media";
+import { compressAvatarFile, extractPastedFiles } from "@/lib/media";
 import {
   type EnvelopePayload,
   extractHashtags,
@@ -1250,7 +1250,7 @@ export function MicroblogApp() {
     <div className="min-h-screen bg-[#09090b] text-zinc-100">
       {/* TOP INFRASTRUCTURE NAVIGATION BAR */}
       <header className="sticky top-0 z-30 border-b border-zinc-800 bg-[#09090b]/95 backdrop-blur">
-        <div className="mx-auto max-w-[1440px] px-4 h-14 flex items-center justify-between gap-4">
+        <div className="w-full px-4 h-14 flex items-center justify-between gap-4">
           {/* Brand Wordmark */}
           <div className="flex items-center gap-5 min-w-0">
             <button
@@ -1538,20 +1538,18 @@ export function MicroblogApp() {
           <SkillsPanel />
         </div>
       ) : view.kind === "messages" && client ? (
-        <div className="mx-auto max-w-6xl px-4 py-6">
-          <MessagesPanel
-            client={client}
-            pubkey={pubkey}
-            vault={vault}
-            onUpdateVault={updateVault}
-            profileMap={profileMap}
-            handleOwnerMap={handleOwnerMap}
-            verifiedHandleByPubkey={verifiedHandleByPubkey}
-            initialTarget={view.initialTarget}
-          />
-        </div>
+        <MessagesPanel
+          client={client}
+          pubkey={pubkey}
+          vault={vault}
+          onUpdateVault={updateVault}
+          profileMap={profileMap}
+          handleOwnerMap={handleOwnerMap}
+          verifiedHandleByPubkey={verifiedHandleByPubkey}
+          initialTarget={view.initialTarget}
+        />
       ) : view.kind === "stages" && client ? (
-        <div className="mx-auto max-w-6xl px-4 py-6">
+        <div className="w-full px-5 py-5">
           <GlobalStagesPanel
             client={client}
             pubkey={pubkey}
@@ -1563,7 +1561,7 @@ export function MicroblogApp() {
           />
         </div>
       ) : view.kind === "browse" ? (
-        <div className="mx-auto max-w-6xl px-4 py-6">
+        <div className="w-full px-5 py-5">
           <BrowseServersPanel
             publicSpaces={publicSpaces}
             joinedPublicSpaceIds={vault.joinedPublicSpaces}
@@ -1575,20 +1573,18 @@ export function MicroblogApp() {
           />
         </div>
       ) : view.kind === "server" && client ? (
-        <div className="mx-auto max-w-7xl px-4 py-5">
-          <ServerWorkspace
-            client={client}
-            spaceId={view.spaceId}
-            pubkey={pubkey}
-            displayName={myDisplayName}
-            vault={vault}
-            onUpdateVault={updateVault}
-            profileMap={profileMap}
-            verifiedHandleByPubkey={verifiedHandleByPubkey}
-          />
-        </div>
+        <ServerWorkspace
+          client={client}
+          spaceId={view.spaceId}
+          pubkey={pubkey}
+          displayName={myDisplayName}
+          vault={vault}
+          onUpdateVault={updateVault}
+          profileMap={profileMap}
+          verifiedHandleByPubkey={verifiedHandleByPubkey}
+        />
       ) : (
-        <div className="mx-auto max-w-7xl px-4 py-5 space-y-5">
+        <div className="w-full px-5 py-5 space-y-5">
           {/* LIVE GLOBAL STAGE NOTIFICATION BAR ON HOME */}
           {isFeedView && liveGlobalStagesCount > 0 && (
             <div className="border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -2245,8 +2241,17 @@ export function MicroblogApp() {
                     <textarea
                       data-testid="composer-input"
                       rows={3}
-                      placeholder="Broadcast a signed event, image, video, or file... Use #hashtags for deterministic topic routing."
+                      placeholder="Broadcast a signed event, image, video, or file (Ctrl+V to paste images)... Use #hashtags for deterministic topic routing."
                       value={composerText}
+                      onPaste={(e) => {
+                        const pasted = extractPastedFiles(e.clipboardData);
+                        if (pasted.length > 0 && client) {
+                          e.preventDefault();
+                          const dt = new DataTransfer();
+                          for (const f of pasted) dt.items.add(f);
+                          void handleAttachFiles(dt.files);
+                        }
+                      }}
                       onChange={(e) => setComposerText(e.target.value)}
                       className="w-full resize-none border border-zinc-800 bg-[#09090b] p-3 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-500 focus:outline-none"
                     />

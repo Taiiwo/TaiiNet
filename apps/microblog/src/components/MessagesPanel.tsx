@@ -2,6 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowDown,
   Check,
   Copy,
   ImagePlus,
@@ -34,6 +35,7 @@ import {
   type TaiiNetClient,
 } from "taiinet";
 import { AvatarBadge } from "@/components/BlobMedia";
+import { extractPastedFiles } from "@/lib/media";
 import {
   type EncryptedBlobRef,
   type EnvelopePayload,
@@ -44,6 +46,7 @@ import {
   type ProfilePayload,
   shortKey,
 } from "@/lib/schema";
+import { useAutoScroll } from "@/lib/useAutoScroll";
 import type {
   InboxNoticePayload,
   LocalGroupChatRecord,
@@ -470,10 +473,10 @@ export function MessagesPanel({
     }
   };
 
-  const handleAttachEncryptedFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+  const encryptAndAttachFiles = async (files: File[]) => {
+    if (files.length === 0) return;
     const refs: EncryptedBlobRef[] = [];
-    for (const file of Array.from(files).slice(0, 3)) {
+    for (const file of files.slice(0, 3)) {
       const raw = new Uint8Array(await file.arrayBuffer());
       const enc = encryptBlobBytes(raw);
       const manifest: BlobManifest = await client.putBlob(enc.ciphertext, {
@@ -487,8 +490,26 @@ export function MessagesPanel({
       });
     }
     setPendingBlobs((prev) => [...prev, ...refs].slice(0, 3));
+  };
+
+  const handleAttachEncryptedFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    await encryptAndAttachFiles(Array.from(files));
     if (fileRef.current) fileRef.current.value = "";
   };
+
+  const handleDmPaste = (e: React.ClipboardEvent) => {
+    const pasted = extractPastedFiles(e.clipboardData);
+    if (pasted.length > 0) {
+      e.preventDefault();
+      void encryptAndAttachFiles(pasted);
+    }
+  };
+
+  const dmScroll = useAutoScroll(
+    activeMeta?.topicId ?? "none",
+    messages.length,
+  );
 
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -522,6 +543,7 @@ export function MessagesPanel({
       kind: "envelope",
       envelope,
     });
+    dmScroll.scrollToBottom("smooth");
 
     // If 1:1 DM, ensure recipient has this DM open via inbox ping on first messages
     if (active?.kind === "dm" && messages.length === 0) {
@@ -539,10 +561,10 @@ export function MessagesPanel({
   return (
     <div
       data-testid="messages-panel"
-      className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-[70vh]"
+      className="h-[calc(100vh-3.5rem)] w-full flex overflow-hidden bg-[#0e0e11]"
     >
       {/* LEFT SIDEBAR: DMs & Encrypted Group Chats */}
-      <aside className="lg:col-span-4 border border-zinc-800 bg-[#0e0e11] flex flex-col">
+      <aside className="w-72 shrink-0 h-full border-r border-zinc-800 bg-[#0b0b0e] flex flex-col overflow-hidden">
         <div className="p-4 border-b border-zinc-800 space-y-3">
           <div className="flex items-center justify-between">
             <span className="inline-flex items-center gap-2 font-mono text-xs font-semibold uppercase tracking-wider text-zinc-200">
@@ -640,7 +662,7 @@ export function MessagesPanel({
         </div>
 
         {/* Conversation List */}
-        <div className="flex-1 overflow-y-auto divide-y divide-zinc-800/80">
+        <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-zinc-800/80">
           {vault.dmPeers.length > 0 && (
             <div className="p-2 space-y-1">
               <div className="px-2 py-1 font-mono text-[10px] uppercase tracking-widest text-zinc-500">
@@ -730,8 +752,8 @@ export function MessagesPanel({
         </div>
       </aside>
 
-      {/* RIGHT PANE: Encrypted Chat Thread */}
-      <section className="lg:col-span-8 border border-zinc-800 bg-[#0e0e11] flex flex-col">
+      {/* RIGHT PANE: FULL-HEIGHT ENCRYPTED CHAT THREAD */}
+      <section className="flex-1 min-w-0 h-full bg-[#0e0e11] flex flex-col overflow-hidden">
         {!active || !activeMeta ? (
           <div className="flex-1 flex flex-col items-center justify-center p-10 text-center space-y-2">
             <MessageSquare className="h-6 w-6 text-zinc-600" />
@@ -869,11 +891,14 @@ export function MessagesPanel({
                 </div>
               )}
 
-            {/* Message Stream */}
-            <div
-              data-testid="dm-message-list"
-              className="flex-1 overflow-y-auto p-4 space-y-3 max-h-[520px]"
-            >
+            {/* Message Stream (Full-Viewport Auto-Scrolling) */}
+            <div className="relative flex-1 min-h-0 flex flex-col">
+              <div
+                ref={dmScroll.containerRef}
+                onScroll={dmScroll.onScroll}
+                data-testid="dm-message-list"
+                className="flex-1 min-h-0 overflow-y-auto p-5 space-y-3"
+              >
               {undecryptableCount > 0 && (
                 <div
                   data-testid="dm-undecryptable-notice"
@@ -886,7 +911,7 @@ export function MessagesPanel({
               )}
 
               {messages.length === 0 ? (
-                <div className="p-8 text-center font-mono text-xs text-zinc-500">
+                <div className="h-full flex items-center justify-center p-8 text-center font-mono text-xs text-zinc-500">
                   No decrypted messages yet. Everything sent here is sealed with
                   XChaCha20-Poly1305 before leaving your browser.
                 </div>
@@ -895,7 +920,7 @@ export function MessagesPanel({
                   <div
                     key={m.id}
                     data-testid="dm-message-item"
-                    className="border border-zinc-800/80 bg-[#09090b] p-3 space-y-2"
+                    className="border border-zinc-800/80 bg-[#09090b] p-3.5 space-y-2"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
@@ -927,6 +952,17 @@ export function MessagesPanel({
                     )}
                   </div>
                 ))
+              )}
+              </div>
+
+              {dmScroll.showJumpToBottom && (
+                <button
+                  type="button"
+                  onClick={() => dmScroll.scrollToBottom("smooth")}
+                  className="absolute bottom-3 right-5 inline-flex items-center gap-1.5 border border-zinc-700 bg-zinc-900/95 px-3 py-1.5 font-mono text-[11px] text-emerald-400 shadow-lg hover:bg-zinc-800 transition"
+                >
+                  <ArrowDown className="h-3 w-3" /> Jump to Latest
+                </button>
               )}
             </div>
 
@@ -993,8 +1029,9 @@ export function MessagesPanel({
                 <input
                   data-testid="input-dm-message"
                   type="text"
-                  placeholder="Write an end-to-end encrypted message..."
+                  placeholder="Write an end-to-end encrypted message (Ctrl+V to paste images)..."
                   value={msgText}
+                  onPaste={handleDmPaste}
                   onChange={(e) => {
                     setMsgText(e.target.value);
                     client.publishEphemeral(`eph:chat:${activeMeta.topicId}`, {
