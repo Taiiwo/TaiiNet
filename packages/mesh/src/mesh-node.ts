@@ -457,7 +457,8 @@ export class MeshNode {
 
   /**
    * Fetches a SHA-256 verified content-addressed blob chunk:
-   * checks local storage first, then queries WebRTC peers and seeders/HTTP relays in parallel.
+   * checks local storage first, then queries direct WebRTC/P2P peers first (offloading
+   * serverless bandwidth and avoiding HTTP 404s!), falling back to WS/HTTP seeders if needed.
    */
   async requestBlobChunk(
     hash: string,
@@ -469,30 +470,49 @@ export class MeshNode {
     const openLinks = Array.from(this.links.values()).filter((l) => l.isOpen());
     if (openLinks.length === 0) return null;
 
-    // Prefer direct WebRTC peers first, alongside server relays
-    openLinks.sort((a, b) => {
-      const rank = (k: string) => (k === "webrtc" ? 0 : k === "memory" ? 1 : 2);
-      return rank(a.kind) - rank(b.kind);
-    });
+    const p2pLinks = openLinks.filter(
+      (l) => l.kind === "webrtc" || l.kind === "memory",
+    );
+    const serverLinks = openLinks.filter(
+      (l) => l.kind === "websocket" || l.kind === "http",
+    );
 
-    return new Promise<Uint8Array | null>((resolve) => {
-      const timer = setTimeout(() => {
-        this.resolvePendingBlob(hash, null);
-      }, timeoutMs);
+    const fetchFrom = (targets: PeerLink[], ms: number) =>
+      new Promise<Uint8Array | null>((resolve) => {
+        if (targets.length === 0) {
+          resolve(null);
+          return;
+        }
+        const timer = setTimeout(() => {
+          this.resolvePendingBlob(hash, null);
+        }, ms);
 
-      const req: PendingBlobRequest = {
-        resolve,
-        timer,
-        remainingPeers: openLinks.length,
-      };
-      const list = this.pendingBlobRequests.get(hash) ?? [];
-      list.push(req);
-      this.pendingBlobRequests.set(hash, list);
+        const req: PendingBlobRequest = {
+          resolve,
+          timer,
+          remainingPeers: targets.length,
+        };
+        const list = this.pendingBlobRequests.get(hash) ?? [];
+        list.push(req);
+        this.pendingBlobRequests.set(hash, list);
 
-      for (const link of openLinks) {
-        link.send({ type: FrameType.BlobFetch, hash });
-      }
-    });
+        for (const link of targets) {
+          link.send({ type: FrameType.BlobFetch, hash });
+        }
+      });
+
+    if (p2pLinks.length > 0) {
+      const fromPeers = await fetchFrom(
+        p2pLinks,
+        serverLinks.length > 0 ? Math.min(2000, timeoutMs) : timeoutMs,
+      );
+      if (fromPeers) return fromPeers;
+    }
+
+    if (serverLinks.length > 0) {
+      return fetchFrom(serverLinks, timeoutMs);
+    }
+    return null;
   }
 
   private resolvePendingBlob(hash: string, data: Uint8Array | null): void {

@@ -68,11 +68,12 @@ export class WebTorrentSignaling {
 
   private readonly sockets = new Map<string, WebSocket>();
   private readonly reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly topicToHash = new Map<string, string>();
-  private readonly hashToTopic = new Map<string, string>();
+  private readonly discoveryHash: string;
+  private readonly discoveryTopic = "taiinet:mesh";
   private readonly pendingOffers = new Map<string, PendingOffer>();
   private readonly seenRemoteOffers = new Set<string>();
   private announceTimer: ReturnType<typeof setInterval> | null = null;
+  private hasStartedAnnouncing = false;
   private closed = false;
 
   constructor(opts: WebTorrentSignalingOptions) {
@@ -80,6 +81,7 @@ export class WebTorrentSignaling {
     this.trackers = opts.trackers ?? DEFAULT_PUBLIC_WEBTORRENT_TRACKERS;
     this.iceServers = opts.iceServers ?? DEFAULT_ICE_SERVERS;
     this.namespace = opts.namespace ?? "taiinet-v1";
+    this.discoveryHash = sha256Hex(`${this.namespace}:${this.discoveryTopic}`).slice(0, 20);
     // Standard 20-char ASCII WebTorrent peer_id
     const suffix = opts.localPeerId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 14);
     this.trackerPeerId = `-TN01-${suffix.padEnd(14, "0")}`;
@@ -110,33 +112,25 @@ export class WebTorrentSignaling {
     if (!this.announceTimer) {
       this.announceTimer = setInterval(() => {
         this.pruneStaleOffers();
-        if (this.opts.getConnectedWebRTCCount() < this.opts.targetDegree) {
-          for (const topic of this.topicToHash.keys()) {
-            void this.announceTopic(topic);
-          }
+        if (
+          this.hasStartedAnnouncing &&
+          this.opts.getConnectedWebRTCCount() < this.opts.targetDegree
+        ) {
+          void this.announceSwarm();
         }
-      }, 15_000);
+      }, 25_000);
     }
   }
 
-  addTopic(topic: string): void {
+  addTopic(_topic: string): void {
     if (this.closed || this.opts.disableWebRTC) return;
-    if (this.topicToHash.has(topic)) return;
-    // Only announce up to 2 core topics on public trackers (e.g. idx:posts:*)
-    // because once WebRTC opens, all subscribed topics multiplex over that single DataChannel!
-    if (this.topicToHash.size >= 2) return;
-
-    const infoHash = sha256Hex(`${this.namespace}:${topic}`).slice(0, 20);
-    this.topicToHash.set(topic, infoHash);
-    this.hashToTopic.set(infoHash, topic);
-    void this.announceTopic(topic);
+    if (this.hasStartedAnnouncing) return;
+    this.hasStartedAnnouncing = true;
+    void this.announceSwarm();
   }
 
-  removeTopic(topic: string): void {
-    const hash = this.topicToHash.get(topic);
-    if (!hash) return;
-    this.topicToHash.delete(topic);
-    this.hashToTopic.delete(hash);
+  removeTopic(_topic: string): void {
+    // Discovery swarm stays active while node is alive
   }
 
   private connectTracker(url: string): void {
@@ -153,8 +147,8 @@ export class WebTorrentSignaling {
           return;
         }
         this.opts.onTrackerStatusChange?.(this.connectedTrackerCount);
-        for (const topic of this.topicToHash.keys()) {
-          void this.announceTopicOnSocket(ws, topic);
+        if (this.hasStartedAnnouncing) {
+          void this.announceOnSocket(ws);
         }
       });
 
@@ -188,23 +182,21 @@ export class WebTorrentSignaling {
     }
   }
 
-  private async announceTopic(topic: string): Promise<void> {
+  private async announceSwarm(): Promise<void> {
     if (this.closed || this.opts.disableWebRTC) return;
     if (this.opts.getConnectedWebRTCCount() >= this.opts.targetDegree) return;
     for (const ws of this.sockets.values()) {
       if (ws.readyState === WebSocket.OPEN) {
-        await this.announceTopicOnSocket(ws, topic);
+        await this.announceOnSocket(ws);
       }
     }
   }
 
-  private async createOffersForTopic(
-    topic: string,
+  private async createOffers(
     count: number,
   ): Promise<{ offer_id: string; offer: { type: "offer"; sdp: string } }[]> {
-    const offers: { offer_id: string; offer: { type: "offer"; sdp: string } }[] = [];
-    for (let i = 0; i < count; i++) {
-      if (this.closed) break;
+    const tasks = Array.from({ length: count }, async () => {
+      if (this.closed) return null;
       try {
         const pc = new RTCPeerConnection({ iceServers: this.iceServers });
         const dc = pc.createDataChannel("taiinet-v1", { ordered: true });
@@ -214,7 +206,7 @@ export class WebTorrentSignaling {
         const pending: PendingOffer = {
           pc,
           dc,
-          topic,
+          topic: this.discoveryTopic,
           createdAt: Date.now(),
           accepted: false,
         };
@@ -222,13 +214,13 @@ export class WebTorrentSignaling {
 
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
-        await waitForIceGathering(pc, 1200);
+        await waitForIceGathering(pc, 2500);
 
         const fullSdp = pc.localDescription?.sdp;
         if (!fullSdp) {
           pc.close();
           this.pendingOffers.delete(offerId);
-          continue;
+          return null;
         }
 
         dc.onopen = () => {
@@ -240,36 +232,39 @@ export class WebTorrentSignaling {
             pc,
             dc,
           );
-          this.opts.onPeerLink(link, topic);
+          this.opts.onPeerLink(link, this.discoveryTopic);
         };
 
-        offers.push({
+        return {
           offer_id: offerId,
-          offer: { type: "offer", sdp: fullSdp },
-        });
+          offer: { type: "offer" as const, sdp: fullSdp },
+        };
       } catch {
-        // skip failed offer creation
+        return null;
       }
-    }
-    return offers;
+    });
+
+    const resolved = await Promise.all(tasks);
+    return resolved.filter(
+      (x): x is { offer_id: string; offer: { type: "offer"; sdp: string } } =>
+        x !== null,
+    );
   }
 
-  private async announceTopicOnSocket(ws: WebSocket, topic: string): Promise<void> {
+  private async announceOnSocket(ws: WebSocket): Promise<void> {
     if (ws.readyState !== WebSocket.OPEN || this.closed) return;
-    const infoHash = this.topicToHash.get(topic);
-    if (!infoHash) return;
 
     const needed = Math.max(
       1,
-      Math.min(3, this.opts.targetDegree - this.opts.getConnectedWebRTCCount()),
+      Math.min(2, this.opts.targetDegree - this.opts.getConnectedWebRTCCount()),
     );
-    const offers = await this.createOffersForTopic(topic, needed);
+    const offers = await this.createOffers(needed);
     if (ws.readyState !== WebSocket.OPEN || offers.length === 0) return;
 
     ws.send(
       JSON.stringify({
         action: "announce",
-        info_hash: infoHash,
+        info_hash: this.discoveryHash,
         peer_id: this.trackerPeerId,
         numwant: needed,
         uploaded: 0,
@@ -286,9 +281,8 @@ export class WebTorrentSignaling {
   ): Promise<void> {
     if (this.closed) return;
     const infoHash = typeof msg.info_hash === "string" ? msg.info_hash : null;
-    if (!infoHash) return;
-    const topic = this.hashToTopic.get(infoHash);
-    if (!topic) return;
+    if (!infoHash || infoHash !== this.discoveryHash) return;
+    const topic = this.discoveryTopic;
 
     const remotePeerId = typeof msg.peer_id === "string" ? msg.peer_id : null;
     if (!remotePeerId || remotePeerId === this.trackerPeerId) return;
@@ -324,7 +318,7 @@ export class WebTorrentSignaling {
         await pc.setRemoteDescription(new RTCSessionDescription(msg.offer));
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
-        await waitForIceGathering(pc, 1200);
+        await waitForIceGathering(pc, 2500);
 
         const fullSdp = pc.localDescription?.sdp;
         if (fullSdp && ws.readyState === WebSocket.OPEN) {
