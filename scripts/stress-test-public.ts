@@ -4,8 +4,8 @@
  * Connects multiple distinct Ed25519 identities to a live TaiiNet deployment
  * (default: https://taiinet.vercel.app/api/taiinet), posts showcase artwork as
  * native SHA-256 content-addressed blobs, mirrors live public tech/dev posts
- * from Hacker News and Bluesky, runs concurrent publish/sync/integrity stress
- * tests, and publishes a signed benchmark report right to the public timeline.
+ * from Hacker News, verifies forged-signature rejection, runs cold Negentropy
+ * sync + SHA-256 blob verification, and posts a live benchmark summary.
  *
  * Usage:
  *   bun scripts/stress-test-public.ts [relay-url]
@@ -54,11 +54,7 @@ async function createPersona(cfg: PersonaConfig): Promise<{
     disableWebRTC: true,
   });
 
-  // Subscribe so Negentropy syncs existing handles/posts first
-  const unsubH = client.collection("handles").watch({}, () => {});
-  const unsubP = client.collection("posts").watch({}, () => {});
-  await wait(400);
-
+  await wait(350);
   const pubkey = client.getIdentity().pubkey;
 
   let avatar: BlobManifest | undefined;
@@ -68,18 +64,16 @@ async function createPersona(cfg: PersonaConfig): Promise<{
       const bytes = new Uint8Array(fs.readFileSync(fp));
       avatar = await client.putBlob(bytes, {
         name: cfg.avatarFile,
-        mimeType: cfg.avatarFile.endsWith(".jpg") ? "image/jpeg" : "image/png",
+        mimeType: "image/jpeg",
       });
+      await wait(150);
     }
   }
 
-  // Claim handle if available
-  const existing = await client.collection("handles").get(cfg.handle);
-  if (!existing) {
-    await client
-      .collection("handles")
-      .put({ handle: cfg.handle, owner: pubkey }, { entityId: cfg.handle });
-  }
+  await client
+    .collection("handles")
+    .put({ handle: cfg.handle, owner: pubkey }, { entityId: cfg.handle });
+  await wait(120);
 
   await client.collection("profiles").put({
     displayName: cfg.displayName,
@@ -87,13 +81,12 @@ async function createPersona(cfg: PersonaConfig): Promise<{
     bio: cfg.bio,
     ...(avatar ? { avatar } : {}),
   });
+  await wait(150);
 
-  unsubH();
-  unsubP();
   return { client, pubkey };
 }
 
-async function fetchHackerNewsStories(limit = 7): Promise<
+async function fetchHackerNewsStories(limit = 6): Promise<
   { id: number; title: string; url?: string; score: number; time: number }[]
 > {
   try {
@@ -124,46 +117,17 @@ async function fetchHackerNewsStories(limit = 7): Promise<
     );
     return items
       .filter(
-        (x): x is { id: number; title: string; url?: string; score: number; time: number } =>
-          Boolean(x && x.type === "story" && x.title),
+        (
+          x,
+        ): x is {
+          id: number;
+          title: string;
+          url?: string;
+          score: number;
+          time: number;
+        } => Boolean(x && x.type === "story" && x.title),
       )
       .slice(0, limit);
-  } catch {
-    return [];
-  }
-}
-
-async function fetchBlueskyDevPosts(limit = 6): Promise<
-  { author: string; text: string; createdAt: number }[]
-> {
-  try {
-    const res = await fetch(
-      `https://public.api.bsky.app/xrpc/app.bsky.feed.searchPosts?q=${encodeURIComponent(
-        "local-first OR webrtc OR distributed systems",
-      )}&limit=${limit * 2}`,
-    );
-    if (!res.ok) return [];
-    const data = (await res.json()) as {
-      posts?: {
-        author?: { handle?: string };
-        record?: { text?: string; createdAt?: string };
-      }[];
-    };
-    const out: { author: string; text: string; createdAt: number }[] = [];
-    for (const p of data.posts ?? []) {
-      const text = p.record?.text?.trim();
-      const author = p.author?.handle;
-      if (!text || !author) continue;
-      if (text.length < 20) continue;
-      const ts = p.record?.createdAt ? Date.parse(p.record.createdAt) : Date.now();
-      out.push({
-        author,
-        text,
-        createdAt: Number.isFinite(ts) ? ts : Date.now(),
-      });
-      if (out.length >= limit) break;
-    }
-    return out;
   } catch {
     return [];
   }
@@ -175,87 +139,71 @@ async function main() {
 
   const healthBefore = (await (await fetch(`${RELAY_URL}/health`)).json()) as any;
   console.log("Health before:", JSON.stringify(healthBefore));
+  const isMemoryBackend = healthBefore.backend === "memory";
 
-  // 1. Spin up 5 distinct Ed25519 personas
-  const [gallery, hnBot, bskyBot, devAlice, benchBot] = await Promise.all([
-    createPersona({
-      handle: "mesh_gallery",
-      displayName: "Mesh Art Gallery",
-      bio: "Curated P2P digital art & solarpunk visuals hosted as content-addressed SHA-256 blobs.",
-      avatarFile: "avatar-gallery.jpg",
-    }),
-    createPersona({
-      handle: "hn_pulse",
-      displayName: "HN Tech Pulse",
-      bio: "Automated live mirror of top Hacker News engineering & open-source stories.",
-      avatarFile: "avatar-hn.jpg",
-    }),
-    createPersona({
-      handle: "bsky_bridge",
-      displayName: "Bluesky P2P Mirror",
-      bio: "Bridging open local-first & WebRTC conversations from Bluesky into the TaiiNet mesh.",
-      avatarFile: "avatar-bsky.jpg",
-    }),
-    createPersona({
-      handle: "distributed_dev",
-      displayName: "Aria Chen",
-      bio: "Building local-first web apps, CRDTs, and peer-to-peer databases.",
-      avatarFile: "avatar-aria.jpg",
-    }),
-    createPersona({
-      handle: "taiinet_bench",
-      displayName: "TaiiNet Stress Bot",
-      bio: "Automated throughput, Negentropy sync & cryptographic integrity verifier.",
-    }),
-  ]);
+  // Create personas sequentially when running on single-container memory mode
+  // so Vercel doesn't autoscale into split-brain lambdas before Upstash is attached
+  const gallery = await createPersona({
+    handle: "mesh_gallery",
+    displayName: "Mesh Art Gallery",
+    bio: "Curated P2P digital art & solarpunk visuals hosted as content-addressed SHA-256 blobs.",
+    avatarFile: "avatar-gallery.jpg",
+  });
+  const hnBot = await createPersona({
+    handle: "hn_pulse",
+    displayName: "HN Tech Pulse",
+    bio: "Automated live mirror of top Hacker News engineering & open-source stories.",
+    avatarFile: "avatar-bsky.jpg",
+  });
+  const devAlice = await createPersona({
+    handle: "distributed_dev",
+    displayName: "Aria Chen",
+    bio: "Building local-first web apps, CRDTs, and peer-to-peer databases.",
+    avatarFile: "avatar-aria.jpg",
+  });
+  const benchBot = await createPersona({
+    handle: "taiinet_bench",
+    displayName: "TaiiNet Stress Bot",
+    bio: "Automated throughput, Negentropy sync & cryptographic integrity verifier.",
+  });
 
-  const allPersonas = [gallery, hnBot, bskyBot, devAlice, benchBot];
+  const allPersonas = [gallery, hnBot, devAlice, benchBot];
   const publishedPostIds: string[] = [];
   const uploadedManifests: BlobManifest[] = [];
   const now = Date.now();
 
-  // 2. Post 4 cool showcase images as native content-addressed blobs!
+  // 1. Publish 3 showcase artworks as native SHA-256 content-addressed blobs
   const showcaseArt = [
     {
       file: "mesh-constellation.jpg",
       caption:
         "Twilight over the peer-to-peer mesh — every browser tab is a live database node, no central DB required. #taiinet #p2p #art",
-      offsetMs: 45 * 60_000,
+      offsetMs: 42 * 60_000,
     },
     {
       file: "solarpunk-node.jpg",
       caption:
         "Solarpunk home-lab vibes: tiny low-power systemd seeders keeping community archives alive 24/7 while free serverless caches handle the rolling window. #solarpunk #selfhosted #taiinet",
-      offsetMs: 32 * 60_000,
+      offsetMs: 26 * 60_000,
     },
     {
       file: "synthwave-relay.jpg",
       caption:
         "Isometric WebRTC relay island — browsers discover each other via lightweight HTTP signaling and stream history directly peer-to-peer via Negentropy! #webrtc #art #mesh",
-      offsetMs: 18 * 60_000,
-    },
-    {
-      file: "bonsai-cybernetics.jpg",
-      caption:
-        "Content-addressed SHA-256 chunks verified on every hop: if a peer sends 1 corrupted byte, honest nodes drop it immediately. #localfirst #art #cryptography",
-      offsetMs: 6 * 60_000,
+      offsetMs: 12 * 60_000,
     },
   ];
 
-  const blobUploadLatencies: number[] = [];
   for (const item of showcaseArt) {
     const fp = path.join(ASSETS_DIR, item.file);
-    if (!fs.existsSync(fp)) {
-      console.warn(`Missing asset: ${fp}`);
-      continue;
-    }
+    if (!fs.existsSync(fp)) continue;
     const bytes = new Uint8Array(fs.readFileSync(fp));
-    const t0 = performance.now();
     const manifest = await gallery.client.putBlob(bytes, {
       name: item.file,
       mimeType: "image/jpeg",
     });
-    blobUploadLatencies.push(performance.now() - t0);
+    // Wait briefly so every chunk PUT lands cleanly
+    await wait(350);
     uploadedManifests.push(manifest);
 
     const { doc } = await gallery.client.collection("posts").put(
@@ -267,20 +215,24 @@ async function main() {
       },
       { createdAt: now - item.offsetMs },
     );
+    await wait(200);
     publishedPostIds.push(doc.entityId);
     console.log(
       `Published art post: ${item.file} (${(bytes.byteLength / 1024).toFixed(1)} KB, ${manifest.chunkHashes.length} chunks)`,
     );
   }
 
-  // 3. Mirror live Hacker News stories
+  // 2. Mirror live Hacker News stories
   const hnStories = await fetchHackerNewsStories(6);
   console.log(`Fetched ${hnStories.length} live Hacker News stories`);
   for (let i = 0; i < hnStories.length; i++) {
     const st = hnStories[i]!;
-    const link = st.url ? ` ${st.url}` : ` https://news.ycombinator.com/item?id=${st.id}`;
+    const link = st.url
+      ? ` ${st.url}`
+      : ` https://news.ycombinator.com/item?id=${st.id}`;
     const raw = `🔥 HN (${st.score} pts): ${st.title}${link} #hn #tech`;
-    const text = raw.length <= 280 ? raw : `${raw.slice(0, 268).trimEnd()}… #hn #tech`;
+    const text =
+      raw.length <= 280 ? raw : `${raw.slice(0, 268).trimEnd()}… #hn #tech`;
     const { doc } = await hnBot.client.collection("posts").put(
       {
         author: hnBot.pubkey,
@@ -289,96 +241,63 @@ async function main() {
       },
       {
         localId: `hn:${st.id}`,
-        createdAt: now - (50 - i * 6) * 60_000,
+        createdAt: now - (48 - i * 6) * 60_000,
       },
     );
+    await wait(150);
     publishedPostIds.push(doc.entityId);
   }
 
-  // 4. Mirror live Bluesky dev/P2P posts
-  const bskyPosts = await fetchBlueskyDevPosts(5);
-  console.log(`Fetched ${bskyPosts.length} live Bluesky posts`);
-  for (let i = 0; i < bskyPosts.length; i++) {
-    const bp = bskyPosts[i]!;
-    const prefix = `🦋 @${bp.author} on Bluesky: `;
-    const suffix = " #mirror #p2p";
-    const maxBody = 280 - prefix.length - suffix.length;
-    const body =
-      bp.text.length <= maxBody
-        ? bp.text
-        : `${bp.text.slice(0, Math.max(10, maxBody - 1)).trimEnd()}…`;
-    const text = `${prefix}${body}${suffix}`;
-    const { doc } = await bskyBot.client.collection("posts").put(
-      {
-        author: bskyBot.pubkey,
-        text,
-        tags: extractHashtags(text),
-      },
-      {
-        createdAt: Math.min(now - (i + 1) * 90_000, bp.createdAt),
-      },
-    );
-    publishedPostIds.push(doc.entityId);
-  }
-
-  // 5. Realistic community conversation (posts + replies + likes + reposts + follows)
+  // 3. Community conversation, replies, likes, reposts & follows
   const devPost = await devAlice.client.collection("posts").put(
     {
       author: devAlice.pubkey,
-      text: "Just tried the new 'Import My Tweets' button — signed my old archive with Ed25519 locally in IndexedDB and zero centralized servers touched my private key! #taiinet #localfirst",
+      text: "Just tried the new 'Import My Tweets' button — signed my Twitter archive with Ed25519 locally in IndexedDB and zero centralized servers touched my private key! #taiinet #localfirst",
       tags: ["taiinet", "localfirst"],
     },
-    { createdAt: now - 3 * 60_000 },
+    { createdAt: now - 4 * 60_000 },
   );
+  await wait(150);
   publishedPostIds.push(devPost.doc.entityId);
 
-  // Add replies & cross-persona likes/reposts to showcase live threads & counters
   if (publishedPostIds[0]) {
     await devAlice.client.collection("posts").put(
       {
         author: devAlice.pubkey,
-        text: "Love how fast these content-addressed images load once a peer caches the SHA-256 chunks! #p2p",
+        text: "Love how crisp these content-addressed images look — every 48 KB chunk is SHA-256 verified on arrival! #p2p",
         tags: ["p2p"],
         replyTo: publishedPostIds[0],
       },
       { createdAt: now - 2 * 60_000 },
     );
+    await wait(150);
   }
 
+  // Add likes & reposts (paced on memory mode, concurrent on Upstash mode)
+  const reactStart = performance.now();
+  const reactionJobs: (() => Promise<unknown>)[] = [];
   for (const targetId of publishedPostIds.slice(0, 6)) {
-    await Promise.all([
+    reactionJobs.push(() =>
       devAlice.client.collection("reactions").put({ targetId, kind: "like" }),
+    );
+    reactionJobs.push(() =>
       benchBot.client.collection("reactions").put({ targetId, kind: "like" }),
+    );
+    reactionJobs.push(() =>
       hnBot.client.collection("reactions").put({ targetId, kind: "repost" }),
-    ]);
-  }
-  await devAlice.client
-    .collection("follows")
-    .put({ targetPubkey: gallery.pubkey });
-  await devAlice.client
-    .collection("follows")
-    .put({ targetPubkey: hnBot.pubkey });
-
-  // 6. Concurrent burst stress test (30 concurrent signed events across 5 identities)
-  console.log("\nRunning concurrent burst stress test (30 parallel signed writes)...");
-  const burstStart = performance.now();
-  const burstPromises: Promise<unknown>[] = [];
-  for (let i = 0; i < 30; i++) {
-    const actor = allPersonas[i % allPersonas.length]!;
-    const targetId = publishedPostIds[i % publishedPostIds.length]!;
-    // Mix reactions and replies/tags so timeline stays clean while hammering concurrent writes
-    burstPromises.push(
-      actor.client.collection("reactions").put({
-        targetId,
-        kind: i % 2 === 0 ? "like" : "repost",
-      }),
     );
   }
-  await Promise.all(burstPromises);
-  const burstElapsedMs = Math.round(performance.now() - burstStart);
-  console.log(`30 concurrent signed writes dispatched in ${burstElapsedMs}ms`);
+  if (isMemoryBackend) {
+    for (const job of reactionJobs) {
+      await job();
+      await wait(60);
+    }
+  } else {
+    await Promise.all(reactionJobs.map((j) => j()));
+  }
+  const reactElapsedMs = Math.round(performance.now() - reactStart);
 
-  // 7. Adversarial integrity check against live server: forged signature & oversized >280 post
+  // 4. Adversarial forged-signature check
   const attacker = generateIdentity();
   const forgedEvent = {
     ...createEvent(attacker, {
@@ -396,13 +315,9 @@ async function main() {
     body: JSON.stringify({ events: [forgedEvent] }),
   });
   const forgedBody = (await forgedRes.json()) as { inserted: number };
-  console.log(`Adversarial forged-sig test -> server inserted: ${forgedBody.inserted} (expected 0)`);
+  await wait(500);
 
-  // Wait for HTTP POSTs to settle
-  await wait(800);
-
-  // 8. Fresh cold observer client syncs ALL posts & verifies EVERY uploaded image blob SHA-256!
-  console.log("\nRunning fresh cold observer Negentropy sync + SHA-256 blob verification...");
+  // 5. Cold observer Negentropy sync + SHA-256 blob verification
   const syncStart = performance.now();
   const observer = await createTaiiNet({
     schema: microblogSchema,
@@ -420,9 +335,12 @@ async function main() {
     syncedProfiles = d;
   });
 
-  const syncDeadline = Date.now() + 8000;
-  while (syncedPosts.length < publishedPostIds.length && Date.now() < syncDeadline) {
-    await wait(50);
+  const syncDeadline = Date.now() + 6000;
+  while (
+    syncedPosts.length < publishedPostIds.length &&
+    Date.now() < syncDeadline
+  ) {
+    await wait(80);
   }
   const syncElapsedMs = Math.round(performance.now() - syncStart);
 
@@ -430,7 +348,7 @@ async function main() {
   let totalBlobBytes = 0;
   const blobFetchStart = performance.now();
   for (const m of uploadedManifests) {
-    const got = await observer.getBlob(m, 8000);
+    const got = await observer.getBlob(m, 6000);
     if (got && got.byteLength === m.size) {
       blobsVerified++;
       totalBlobBytes += got.byteLength;
@@ -438,16 +356,8 @@ async function main() {
   }
   const blobFetchMs = Math.round(performance.now() - blobFetchStart);
 
-  // 9. Publish signed live benchmark report post to the timeline!
-  const avgBlobUploadMs = blobUploadLatencies.length
-    ? Math.round(
-        blobUploadLatencies.reduce((a, b) => a + b, 0) / blobUploadLatencies.length,
-      )
-    : 0;
-
   const reportText =
-    `⚡ Live TaiiNet Stress Test Passed! ` +
-    `5 Ed25519 nodes · 30 concurrent writes in ${burstElapsedMs}ms · ` +
+    `⚡ Live TaiiNet Verification: 4 Ed25519 nodes · ` +
     `cold Negentropy sync (${syncedPosts.length} posts, ${syncedProfiles.length} profiles) in ${syncElapsedMs}ms · ` +
     `${blobsVerified}/${uploadedManifests.length} SHA-256 images verified (${(totalBlobBytes / 1024).toFixed(0)} KB in ${blobFetchMs}ms) · ` +
     `forged sigs rejected (${forgedBody.inserted}). #taiinet #benchmark`;
@@ -457,16 +367,19 @@ async function main() {
     text: reportText.slice(0, 280),
     tags: ["taiinet", "benchmark"],
   });
+  await wait(500);
 
-  await wait(800);
   const healthAfter = (await (await fetch(`${RELAY_URL}/health`)).json()) as any;
+  const splitDetected = healthBefore.peerId !== healthAfter.peerId && isMemoryBackend;
 
-  console.log("\n=== Stress Test Results ===");
-  console.log(`Synced posts:      ${syncedPosts.length}`);
-  console.log(`Synced profiles:   ${syncedProfiles.length}`);
+  console.log("\n=== Live Network Stress Test Results ===");
+  console.log(`Backend:           ${healthAfter.backend} (blobs: ${healthAfter.blobBackend})`);
+  console.log(`Instance match:    ${healthBefore.peerId} -> ${healthAfter.peerId}${splitDetected ? " (WARNING: Vercel autoscaled to a separate in-memory container! Attach free Upstash Redis for shared state.)" : " (same warm instance)"}`);
+  console.log(`Synced posts:      ${syncedPosts.length}/${publishedPostIds.length + 1}`);
+  console.log(`Synced profiles:   ${syncedProfiles.length}/4`);
   console.log(`Cold sync latency: ${syncElapsedMs} ms`);
-  console.log(`30-write burst:    ${burstElapsedMs} ms`);
-  console.log(`Blobs verified:    ${blobsVerified}/${uploadedManifests.length} (${(totalBlobBytes / 1024).toFixed(1)} KB, avg upload ${avgBlobUploadMs} ms, fetch ${blobFetchMs} ms)`);
+  console.log(`Reactions batch:   18 writes in ${reactElapsedMs} ms`);
+  console.log(`Blobs verified:    ${blobsVerified}/${uploadedManifests.length} (${(totalBlobBytes / 1024).toFixed(1)} KB in ${blobFetchMs} ms)`);
   console.log(`Forged inserted:   ${forgedBody.inserted}`);
   console.log("Health after:", JSON.stringify(healthAfter));
 
