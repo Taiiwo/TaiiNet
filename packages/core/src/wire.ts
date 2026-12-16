@@ -26,6 +26,7 @@ export const FrameType = {
   BlobFetch: 0x0f,
   BlobChunk: 0x10,
   BlobNotFound: 0x11,
+  Ephemeral: 0x12,
 } as const;
 
 export type FrameType = (typeof FrameType)[keyof typeof FrameType];
@@ -61,7 +62,17 @@ export type WireFrame =
   | { type: typeof FrameType.Error; code: string; message: string }
   | { type: typeof FrameType.BlobFetch; hash: string }
   | { type: typeof FrameType.BlobChunk; hash: string; data: Uint8Array }
-  | { type: typeof FrameType.BlobNotFound; hash: string };
+  | { type: typeof FrameType.BlobNotFound; hash: string }
+  | {
+      type: typeof FrameType.Ephemeral;
+      id: string;
+      topic: string;
+      from: string;
+      pubkey: string;
+      to?: string;
+      payload: unknown;
+      ts: number;
+    };
 
 const textDecoder = new TextDecoder();
 
@@ -166,6 +177,16 @@ export function encodeFrame(frame: WireFrame): Uint8Array {
       return encodeTopicBinaryFrame(FrameType.BlobChunk, frame.hash, frame.data);
     case FrameType.BlobNotFound:
       return encodeJsonFrame(FrameType.BlobNotFound, { hash: frame.hash });
+    case FrameType.Ephemeral:
+      return encodeJsonFrame(FrameType.Ephemeral, {
+        id: frame.id,
+        topic: frame.topic,
+        from: frame.from,
+        pubkey: frame.pubkey,
+        ...(frame.to !== undefined ? { to: frame.to } : {}),
+        payload: frame.payload,
+        ts: frame.ts,
+      });
   }
 }
 
@@ -258,6 +279,10 @@ export function decodeFrame(raw: Uint8Array | ArrayBuffer): WireFrame {
     case FrameType.BlobNotFound: {
       const data = JSON.parse(textDecoder.decode(body));
       return { type, hash: data.hash };
+    }
+    case FrameType.Ephemeral: {
+      const data = JSON.parse(textDecoder.decode(body));
+      return { type, ...data };
     }
     default:
       throw new Error(`Unknown wire frame type: 0x${(type as number).toString(16)}`);

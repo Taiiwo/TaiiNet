@@ -286,7 +286,7 @@ export function parsePinSpec(spec: string): {
   if (trimmed === "*" || trimmed.toLowerCase() === "all") {
     return { mode: "all", topics: ["*"] };
   }
-  if (trimmed.startsWith("idx:")) {
+  if (trimmed.startsWith("idx:") || trimmed.startsWith("enc:")) {
     return { mode: "topics", topics: [trimmed] };
   }
   if (trimmed.startsWith("{")) {

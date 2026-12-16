@@ -16,6 +16,30 @@ function buildIdentityPins(pubkey: string): string[] {
   ];
 }
 
+function buildSpacePins(spec: string): string[] {
+  // Format: <spaceId> or <spaceId>:<enc:topic1,enc:topic2>
+  const colonIdx = spec.indexOf(":");
+  const spaceId = (colonIdx === -1 ? spec : spec.slice(0, colonIdx)).trim();
+  const extraTopics =
+    colonIdx === -1
+      ? []
+      : spec
+          .slice(colonIdx + 1)
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+  return [
+    "idx:spaces:*",
+    "idx:profiles:*",
+    "idx:handles:*",
+    `idx:space_governance:spaceId:${spaceId}`,
+    `idx:channel_messages:spaceId:${spaceId}`,
+    `idx:envelopes:topic:space_${spaceId}`,
+    `idx:stages:spaceId:${spaceId}`,
+    ...extraTopics,
+  ];
+}
+
 function generateSystemdUnit(opts: {
   serviceName: string;
   port: number;
@@ -80,6 +104,7 @@ function parseArgs(argv: string[]) {
     pins: string[];
     peers: string[];
     identities: string[];
+    spaces: string[];
     maxStorageMb: number;
     maxBlobMb: number;
     maxEvents?: number;
@@ -93,6 +118,7 @@ function parseArgs(argv: string[]) {
     pins: [],
     peers: [],
     identities: [],
+    spaces: [],
     maxStorageMb: 512,
     maxBlobMb: 512,
     serviceName: "taiinet-seeder",
@@ -117,6 +143,10 @@ function parseArgs(argv: string[]) {
       opts.pins.push(argv[++i]!);
     } else if (arg === "--pin-identity" && argv[i + 1]) {
       opts.identities.push(argv[++i]!);
+    } else if (arg === "--pin-space" && argv[i + 1]) {
+      opts.spaces.push(argv[++i]!);
+    } else if (arg === "--pin-opaque" && argv[i + 1]) {
+      opts.pins.push(argv[++i]!);
     } else if (arg === "--peer" && argv[i + 1]) {
       opts.peers.push(argv[++i]!);
     } else if (arg === "--max-storage-mb" && argv[i + 1]) {
@@ -140,8 +170,10 @@ Options:
   --port <number>           Listen port (default: 8787)
   --host <address>          Bind host (default: 0.0.0.0)
   --db <path>               SQLite database file or :memory: (default: ./taiinet.sqlite)
-  --pin <spec>              Repeatable pin filter: 'all', '*', 'idx:...', or '{"collection":"posts","tags":"rust"}'
+  --pin <spec>              Repeatable pin filter: 'all', '*', 'idx:...', 'enc:...', or JSON filter
   --pin-identity <pubkey>   Pin all topics linked to an Ed25519 identity pubkey
+  --pin-space <spaceId>     Pin & redistribute a server/space (supports <spaceId>:<enc:topic1,...> for blind seeding)
+  --pin-opaque <enc:...>    Blind-seed an opaque encrypted topic (DM, group chat, or private channel)
   --peer <ws-url>           Repeatable peer server WebSocket URL for server-to-server replication
   --max-storage-mb <number> Rolling-window max event storage in MB (default: 512)
   --max-blob-mb <number>    Rolling-window max blob/media storage in MB (default: 512)
@@ -155,6 +187,9 @@ Options:
 
   for (const pubkey of opts.identities) {
     opts.pins.push(...buildIdentityPins(pubkey));
+  }
+  for (const spaceSpec of opts.spaces) {
+    opts.pins.push(...buildSpacePins(spaceSpec));
   }
   opts.pins = Array.from(new Set(opts.pins));
   return opts;

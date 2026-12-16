@@ -251,4 +251,49 @@ describe("packages/server integration tests", () => {
       await server.stop();
     }
   });
+
+  test("P2-I2: Ephemeral stream delivers live presence/typing/media signals with 0 bytes persisted in storage", async () => {
+    const server = new TaiiServer({ port: 0, dbPath: ":memory:", pins: ["*"] });
+    await server.start();
+
+    const c1 = await createTaiiNet({
+      schema: microSchema,
+      storage: new MemoryAdapter(),
+      relays: [server.wsUrl],
+      disableWebRTC: true,
+    });
+    const c2 = await createTaiiNet({
+      schema: microSchema,
+      storage: new MemoryAdapter(),
+      relays: [server.wsUrl],
+      disableWebRTC: true,
+    });
+
+    try {
+      await waitFor(() => c1.getStats().wsRelays === 1 && c2.getStats().wsRelays === 1);
+      c1.getMesh().subscribe(["eph:stage:demo"]);
+      c2.getMesh().subscribe(["eph:stage:demo"]);
+      await new Promise((r) => setTimeout(r, 80));
+
+      const received: unknown[] = [];
+      c2.onEphemeral("eph:stage:demo", (m) => received.push(m.payload));
+
+      for (let i = 0; i < 20; i++) {
+        c1.publishEphemeral("eph:stage:demo", { typing: true, seq: i });
+      }
+      // Also test targeted ephemeral delivery (e.g. WebRTC stage media SDP signal)
+      c1.publishEphemeral("eph:stage:demo", { directOffer: "v=0" }, c2.getPeerId());
+
+      await waitFor(() => received.length >= 21);
+
+      // Zero bytes persisted to server SQLite or client storage!
+      expect(await server.getStorage().countEvents()).toBe(0);
+      expect(await c1.getStorage().countEvents()).toBe(0);
+      expect(await c2.getStorage().countEvents()).toBe(0);
+    } finally {
+      await c1.close();
+      await c2.close();
+      await server.stop();
+    }
+  });
 });

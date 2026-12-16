@@ -12,6 +12,9 @@
   "types": "./src/index.ts",
   "dependencies": {
     "@taiinet/core": "workspace:*",
+    "@taiinet/crypto": "workspace:*",
+    "@taiinet/rbac": "workspace:*",
+    "@taiinet/media": "workspace:*",
     "@taiinet/storage": "workspace:*",
     "@taiinet/mesh": "workspace:*"
   }

@@ -20,6 +20,7 @@ interface HostingPanelProps {
   pubkey: string;
   stats: TaiiNetStats | null;
   pinnedTags: string[];
+  pinnedSpaces?: { spaceId: string; name: string; spec: string }[];
   onAddPinnedTag: (tag: string) => void;
   onRemovePinnedTag: (tag: string) => void;
   customSeeders: string[];
@@ -35,6 +36,7 @@ export function HostingPanel({
   pubkey,
   stats,
   pinnedTags,
+  pinnedSpaces = [],
   onAddPinnedTag,
   onRemovePinnedTag,
   customSeeders,
@@ -69,9 +71,13 @@ export function HostingPanel({
   const pinTagFlags = pinnedTags
     .map((t) => `--pin idx:posts:tags:${t}`)
     .join(" ");
+  const pinSpaceFlags = pinnedSpaces
+    .map((s) => `--pin-space ${s.spec}`)
+    .join(" ");
+  const allExtraFlags = [pinTagFlags, pinSpaceFlags].filter(Boolean).join(" ");
 
-  const systemdCmd = `bunx taiinet setup-systemd --install --pin-identity ${pubkey}${pinTagFlags ? ` ${pinTagFlags}` : ""} --max-storage-mb 512 --max-blob-mb 512`;
-  const quickRunCmd = `bunx taiinet serve --port 8787 --db ./taiinet.sqlite --pin-identity ${pubkey}${pinTagFlags ? ` ${pinTagFlags}` : ""}`;
+  const systemdCmd = `bunx taiinet setup-systemd --install --pin-identity ${pubkey}${allExtraFlags ? ` ${allExtraFlags}` : ""} --max-storage-mb 512 --max-blob-mb 512`;
+  const quickRunCmd = `bunx taiinet serve --port 8787 --db ./taiinet.sqlite --pin-identity ${pubkey}${allExtraFlags ? ` ${allExtraFlags}` : ""}`;
   const activeCommand = cmdMode === "systemd" ? systemdCmd : quickRunCmd;
 
   const handleCopyCommand = async () => {

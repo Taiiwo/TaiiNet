@@ -44,6 +44,18 @@ export interface MeshNodeOptions {
 
 export type SyncStatus = "offline" | "idle" | "syncing" | "synced";
 
+export interface EphemeralMessage {
+  id: string;
+  topic: string;
+  from: string;
+  pubkey: string;
+  to?: string;
+  payload: unknown;
+  ts: number;
+}
+
+export type EphemeralHandler = (msg: EphemeralMessage) => void;
+
 export interface RelayInfo {
   url: string;
   kind: "websocket" | "http";
@@ -97,6 +109,8 @@ export class MeshNode {
   private readonly reconnectMs: number;
   private readonly guard: PeerGuard;
   private readonly seenEvents = new LruSet<string>(50_000);
+  private readonly seenEphemeral = new LruSet<string>(10_000);
+  private readonly ephemeralListeners = new Map<string, Set<EphemeralHandler>>();
 
   private readonly links = new Map<string, PeerLink>();
   private readonly subscribedTopics = new Set<string>();
@@ -553,6 +567,93 @@ export class MeshNode {
     }
   }
 
+  /**
+   * Publishes an unpersisted ephemeral message (typing, presence, WebRTC Stage/Voice
+   * SDP/ICE signaling, or tree coordination). Writes 0 bytes to storage/Negentropy.
+   */
+  publishEphemeral(topic: string, payload: unknown, toPeerId?: string): void {
+    const frame: Extract<WireFrame, { type: typeof FrameType.Ephemeral }> = {
+      type: FrameType.Ephemeral,
+      id: `eph-${randomLocalId(8)}`,
+      topic,
+      from: this.peerId,
+      pubkey: this.pubkey,
+      ...(toPeerId !== undefined ? { to: toPeerId } : {}),
+      payload,
+      ts: Date.now(),
+    };
+    this.seenEphemeral.add(frame.id);
+    this.forwardEphemeral(frame, null);
+  }
+
+  /**
+   * Subscribes to ephemeral messages for a specific topic (or `"*"` for all topics).
+   */
+  onEphemeral(topic: string, handler: EphemeralHandler): () => void {
+    let set = this.ephemeralListeners.get(topic);
+    if (!set) {
+      set = new Set();
+      this.ephemeralListeners.set(topic, set);
+    }
+    set.add(handler);
+    return () => {
+      set?.delete(handler);
+      if (set && set.size === 0) {
+        this.ephemeralListeners.delete(topic);
+      }
+    };
+  }
+
+  private forwardEphemeral(
+    frame: Extract<WireFrame, { type: typeof FrameType.Ephemeral }>,
+    excludeLinkId: string | null,
+  ): void {
+    if (frame.to) {
+      // Targeted delivery: prefer direct link to target, then introducer, then relay servers
+      for (const link of this.links.values()) {
+        if (!link.isOpen() || link.id === excludeLinkId) continue;
+        if (link.remotePeerId === frame.to) {
+          link.send(frame);
+          return;
+        }
+      }
+      const introducerLinkId = this.peerIntroducers.get(frame.to);
+      if (introducerLinkId && introducerLinkId !== excludeLinkId) {
+        const introducer = this.links.get(introducerLinkId);
+        if (introducer && introducer.isOpen()) {
+          introducer.send(frame);
+          return;
+        }
+      }
+      let sentServer = false;
+      for (const link of this.links.values()) {
+        if (!link.isOpen() || link.id === excludeLinkId) continue;
+        if (link.role === "server") {
+          link.send(frame);
+          sentServer = true;
+        }
+      }
+      if (sentServer) return;
+      // Mesh fallback: flood direct neighbors so multi-hop peers can deliver
+      for (const link of this.links.values()) {
+        if (!link.isOpen() || link.id === excludeLinkId) continue;
+        link.send(frame);
+      }
+      return;
+    }
+
+    for (const link of this.links.values()) {
+      if (!link.isOpen() || link.id === excludeLinkId) continue;
+      const interested =
+        link.role === "server" ||
+        link.subscribedTopics.has("*") ||
+        link.subscribedTopics.has(frame.topic);
+      if (interested) {
+        link.send(frame);
+      }
+    }
+  }
+
   private routeSignal(toPeerId: string, topic: string, signal: SignalPayload): void {
     const frame: WireFrame = {
       type: FrameType.Signal,
@@ -839,6 +940,38 @@ export class MeshNode {
 
       case FrameType.Ping: {
         link.send({ type: FrameType.Pong, ts: frame.ts });
+        break;
+      }
+
+      case FrameType.Ephemeral: {
+        if (!frame.id || this.seenEphemeral.has(frame.id)) return;
+        this.seenEphemeral.add(frame.id);
+        if (frame.from && !this.peerIntroducers.has(frame.from)) {
+          this.peerIntroducers.set(frame.from, link.id);
+        }
+        const forMe = !frame.to || frame.to === this.peerId;
+        if (forMe) {
+          const msg: EphemeralMessage = {
+            id: frame.id,
+            topic: frame.topic,
+            from: frame.from,
+            pubkey: frame.pubkey,
+            ...(frame.to !== undefined ? { to: frame.to } : {}),
+            payload: frame.payload,
+            ts: frame.ts,
+          };
+          const specific = this.ephemeralListeners.get(frame.topic);
+          if (specific) {
+            for (const cb of specific) cb(msg);
+          }
+          const wild = this.ephemeralListeners.get("*");
+          if (wild) {
+            for (const cb of wild) cb(msg);
+          }
+        }
+        if (!frame.to || frame.to !== this.peerId) {
+          this.forwardEphemeral(frame, link.id);
+        }
         break;
       }
 

@@ -217,6 +217,19 @@ export class HttpRelayLink implements PeerLink {
         break;
       }
 
+      case FrameType.Ephemeral: {
+        if (frame.to) {
+          await this.postJson("/signal", {
+            from: frame.from || this.localPeerId,
+            to: frame.to,
+            topic: frame.topic,
+            signal: { __taiinetEphemeral: true, frame },
+          });
+          this.schedulePoll(300);
+        }
+        break;
+      }
+
       case FrameType.Event: {
         await this.postJson("/events", {
           peerId: this.localPeerId,
@@ -380,13 +393,21 @@ export class HttpRelayLink implements PeerLink {
         if (data.signals && data.signals.length > 0) {
           gotSignals = true;
           for (const sig of data.signals) {
-            this.emit({
-              type: FrameType.Signal,
-              from: sig.from,
-              to: sig.to,
-              topic: sig.topic,
-              signal: sig.signal,
-            });
+            const maybeEph = sig.signal as
+              | { __taiinetEphemeral?: boolean; frame?: WireFrame }
+              | null
+              | undefined;
+            if (maybeEph && maybeEph.__taiinetEphemeral && maybeEph.frame) {
+              this.emit(maybeEph.frame);
+            } else {
+              this.emit({
+                type: FrameType.Signal,
+                from: sig.from,
+                to: sig.to,
+                topic: sig.topic,
+                signal: sig.signal,
+              });
+            }
           }
         }
         if (data.peerLists) {

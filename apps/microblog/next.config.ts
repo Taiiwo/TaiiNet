@@ -9,6 +9,9 @@ const nextConfig: NextConfig = {
   transpilePackages: [
     "taiinet",
     "@taiinet/core",
+    "@taiinet/crypto",
+    "@taiinet/rbac",
+    "@taiinet/media",
     "@taiinet/storage",
     "@taiinet/mesh",
     "@taiinet/vercel",

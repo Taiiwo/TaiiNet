@@ -8,6 +8,7 @@ import {
   Camera,
   Check,
   CloudDownload,
+  Compass,
   Copy,
   Globe,
   HardDrive,
@@ -16,8 +17,10 @@ import {
   ImagePlus,
   KeyRound,
   Layers,
+  Lock,
   MessageSquare,
   Paperclip,
+  Plus,
   Radio,
   Repeat2,
   Search,
@@ -37,19 +40,31 @@ import {
   createEvent,
   createTaiiNet,
   DEFAULT_PUBLIC_WEBTORRENT_TRACKERS,
+  deriveInboxTopic,
+  EpochKeyRing,
   generateIdentity,
   makeEntityId,
   type MaterializedDoc,
+  openFromSender,
+  randomLocalId,
+  sealSignedEvent,
+  type SpaceVisibility,
   type TaiiNetClient,
   type TaiiNetStats,
+  verifyInviteToken,
 } from "taiinet";
 import { ArchitecturePanel } from "@/components/ArchitecturePanel";
 import { AvatarBadge, PostAttachmentItem } from "@/components/BlobMedia";
+import { BrowseServersPanel } from "@/components/BrowseServersPanel";
+import { GlobalStagesPanel } from "@/components/GlobalStagesPanel";
 import { HostingPanel } from "@/components/HostingPanel";
+import { MessagesPanel } from "@/components/MessagesPanel";
+import { ServerWorkspace } from "@/components/ServerWorkspace";
 import { SkillsPanel } from "@/components/SkillsPanel";
 import { SocialImportModal } from "@/components/SocialImportModal";
 import { compressAvatarFile } from "@/lib/media";
 import {
+  type EnvelopePayload,
   extractHashtags,
   formatBytes,
   formatRelativeTime,
@@ -63,7 +78,18 @@ import {
   type ProfilePayload,
   type ReactionPayload,
   shortKey,
+  type SpaceDirectoryPayload,
+  type SpaceGovernancePayload,
+  type StageAnnouncementPayload,
 } from "@/lib/schema";
+import {
+  DEFAULT_VAULT,
+  type InboxNoticePayload,
+  type LocalPrivateSpaceRecord,
+  parseVault,
+  type UserVaultState,
+  vaultStorageKey,
+} from "@/lib/vault";
 
 type FeedView =
   | { kind: "global" }
@@ -72,7 +98,17 @@ type FeedView =
   | { kind: "user"; pubkey: string }
   | { kind: "hosting" }
   | { kind: "architecture" }
-  | { kind: "skills" };
+  | { kind: "skills" }
+  | {
+      kind: "messages";
+      initialTarget?:
+        | { kind: "dm"; peerPubkey: string }
+        | { kind: "group"; groupId: string }
+        | null;
+    }
+  | { kind: "stages" }
+  | { kind: "browse" }
+  | { kind: "server"; spaceId: string };
 
 const HOSTING_PREFS_KEY = "taiinet:microblog:hosting-prefs:v1";
 
@@ -125,6 +161,14 @@ export function MicroblogApp() {
     MaterializedDoc<ReactionPayload>[]
   >([]);
   const [follows, setFollows] = useState<MaterializedDoc<FollowPayload>[]>([]);
+  const [publicSpaces, setPublicSpaces] = useState<
+    MaterializedDoc<SpaceDirectoryPayload>[]
+  >([]);
+  const [stages, setStages] = useState<
+    MaterializedDoc<StageAnnouncementPayload>[]
+  >([]);
+  const [vault, setVault] = useState<UserVaultState>(DEFAULT_VAULT);
+  const processedInboxIdsRef = useRef<Set<string>>(new Set());
 
   // Composer state
   const [composerText, setComposerText] = useState("");
@@ -330,6 +374,14 @@ export function MicroblogApp() {
 
     const unsubFollows = client.collection("follows").watch({}, setFollows);
 
+    const unsubSpaces = client
+      .collection("spaces")
+      .watch({}, { sort: { createdAt: -1 } }, setPublicSpaces);
+
+    const unsubStages = client
+      .collection("stages")
+      .watch({}, { sort: { createdAt: -1 } }, setStages);
+
     const unsubAllPosts = client
       .collection("posts")
       .watch({}, { sort: { createdAt: -1 } }, (docs) => {
@@ -349,9 +401,138 @@ export function MicroblogApp() {
       unsubHandles();
       unsubReactions();
       unsubFollows();
+      unsubSpaces();
+      unsubStages();
       unsubAllPosts();
     };
   }, [client]);
+
+  // Load local encrypted-keyring & server vault for current identity
+  useEffect(() => {
+    if (!client || !pubkey) return;
+    let active = true;
+    void (async () => {
+      const raw = await client.getStorage().getMeta(vaultStorageKey(pubkey));
+      if (active) setVault(parseVault(raw));
+    })();
+    return () => {
+      active = false;
+    };
+  }, [client, pubkey]);
+
+  const updateVault = (updater: (prev: UserVaultState) => UserVaultState) => {
+    setVault((prev) => {
+      const next = updater(prev);
+      if (client && pubkey) {
+        void client
+          .getStorage()
+          .setMeta(vaultStorageKey(pubkey), JSON.stringify(next));
+      }
+      return next;
+    });
+  };
+
+  // Watch our opaque encrypted inbox for DM pings, Group Chat invites & Epoch Key Rotations!
+  useEffect(() => {
+    if (!client || !pubkey) return;
+    const inboxFull = deriveInboxTopic(pubkey);
+    const inboxShort = inboxFull.replace(/^idx:envelopes:topic:/, "");
+
+    const unsub = client
+      .collection("envelopes")
+      .watch({ topic: inboxShort }, { sort: { createdAt: 1 } }, (docs) => {
+        const identity = client.getIdentity();
+        for (const doc of docs as MaterializedDoc<EnvelopePayload>[]) {
+          if (processedInboxIdsRef.current.has(doc.entityId)) continue;
+          processedInboxIdsRef.current.add(doc.entityId);
+          if (doc.kind !== "box" || !doc.box) continue;
+          try {
+            const opened = openFromSender<InboxNoticePayload>(
+              identity,
+              doc.box,
+            );
+            const notice = opened.payload;
+            if (notice.kind === "dm_ping") {
+              updateVault((prev) =>
+                prev.dmPeers.includes(opened.senderPubkey)
+                  ? prev
+                  : { ...prev, dmPeers: [opened.senderPubkey, ...prev.dmPeers] },
+              );
+            } else if (
+              (notice.kind === "group_invite" ||
+                notice.kind === "group_epoch_rotate") &&
+              notice.group
+            ) {
+              const incoming = notice.group;
+              updateVault((prev) => {
+                const existing = prev.groupChats[incoming.groupId];
+                let mergedKeyring = incoming.keyring;
+                if (existing) {
+                  const ring = EpochKeyRing.fromJSON(existing.keyring);
+                  ring.merge(incoming.keyring);
+                  mergedKeyring = ring.toJSON();
+                }
+                return {
+                  ...prev,
+                  groupChats: {
+                    ...prev.groupChats,
+                    [incoming.groupId]: { ...incoming, keyring: mergedKeyring },
+                  },
+                };
+              });
+            } else if (
+              (notice.kind === "space_invite" ||
+                notice.kind === "space_epoch_rotate") &&
+              notice.space
+            ) {
+              const incoming = notice.space;
+              updateVault((prev) => {
+                const existing = prev.privateSpaces[incoming.spaceId];
+                let mergedKeyring = incoming.keyring;
+                if (existing) {
+                  const ring = EpochKeyRing.fromJSON(existing.keyring);
+                  ring.merge(incoming.keyring);
+                  mergedKeyring = ring.toJSON();
+                }
+                return {
+                  ...prev,
+                  privateSpaces: {
+                    ...prev.privateSpaces,
+                    [incoming.spaceId]: { ...incoming, keyring: mergedKeyring },
+                  },
+                };
+              });
+            }
+          } catch {
+            // Box not addressed to us or invalid signature
+          }
+        }
+      });
+
+    return unsub;
+  }, [client, pubkey]);
+
+  // Keep browser-pinned servers subscribed on the mesh for continuous persistence & P2P redistribution
+  useEffect(() => {
+    if (!client || vault.pinnedSpaceIds.length === 0) return;
+    const topics: string[] = [];
+    for (const sid of vault.pinnedSpaceIds) {
+      const priv = vault.privateSpaces[sid];
+      if (priv) {
+        topics.push(`idx:envelopes:topic:${priv.keyring.topicId}`);
+      } else {
+        topics.push(
+          `idx:space_governance:spaceId:${sid}`,
+          `idx:channel_messages:spaceId:${sid}`,
+          `idx:channel_card_state:spaceId:${sid}`,
+        );
+      }
+    }
+    client.getMesh().subscribe(topics);
+    return () => {
+      client.getMesh().unsubscribe(topics);
+    };
+  }, [client, vault.pinnedSpaceIds, vault.privateSpaces]);
 
   useEffect(() => {
     if (!client || pinnedTags.length === 0) return;
@@ -374,7 +555,11 @@ export function MicroblogApp() {
       !client ||
       view.kind === "hosting" ||
       view.kind === "architecture" ||
-      view.kind === "skills"
+      view.kind === "skills" ||
+      view.kind === "messages" ||
+      view.kind === "stages" ||
+      view.kind === "browse" ||
+      view.kind === "server"
     ) {
       return;
     }
@@ -917,11 +1102,155 @@ export function MicroblogApp() {
     view.kind === "tag" ||
     view.kind === "user";
 
+  const liveGlobalStagesCount = useMemo(
+    () => stages.filter((s) => s.scope === "global" && s.status === "live").length,
+    [stages],
+  );
+
+  const publicSpaceMap = useMemo(() => {
+    const map = new Map<string, MaterializedDoc<SpaceDirectoryPayload>>();
+    for (const s of publicSpaces) map.set(s.spaceId, s);
+    return map;
+  }, [publicSpaces]);
+
+  const handleCreateSpace = async (opts: {
+    name: string;
+    description: string;
+    visibility: SpaceVisibility;
+  }) => {
+    if (!client || !pubkey) return;
+    const spaceId = `srv-${randomLocalId(6)}`;
+
+    if (opts.visibility === "private") {
+      const ring = EpochKeyRing.create(spaceId);
+      const govPayload: SpaceGovernancePayload = {
+        spaceId,
+        action: "space.create",
+        data: {
+          action: "space.create",
+          spaceId,
+          name: opts.name,
+          description: opts.description,
+          visibility: "private",
+          opaqueTopicId: ring.topicId,
+        },
+      };
+      const inner = createEvent(client.getIdentity(), {
+        collection: "space_governance",
+        kind: "event",
+        entityId: makeEntityId(pubkey, `gov-${randomLocalId(6)}`),
+        indexes: [ring.topicId],
+        payload: govPayload,
+      });
+      const env = sealSignedEvent(
+        inner,
+        ring.getCurrentKey(),
+        ring.topicId,
+        ring.getCurrentEpoch(),
+      );
+      await client.collection("envelopes").put({
+        topic: ring.topicId,
+        kind: "envelope",
+        envelope: env,
+      });
+
+      const rec: LocalPrivateSpaceRecord = {
+        spaceId,
+        name: opts.name,
+        keyring: ring.toJSON(),
+        joinedAt: Date.now(),
+      };
+      updateVault((prev) => ({
+        ...prev,
+        privateSpaces: { ...prev.privateSpaces, [spaceId]: rec },
+        pinnedSpaceIds: Array.from(new Set([...prev.pinnedSpaceIds, spaceId])),
+      }));
+      setView({ kind: "server", spaceId });
+      return;
+    }
+
+    // Public Server: publish to directory + emit causal genesis governance event
+    await client.collection("spaces").put(
+      {
+        spaceId,
+        name: opts.name,
+        description: opts.description,
+        visibility: "public",
+        owner: pubkey,
+      },
+      { localId: spaceId },
+    );
+
+    await client.collection("space_governance").put({
+      spaceId,
+      action: "space.create",
+      data: {
+        action: "space.create",
+        spaceId,
+        name: opts.name,
+        description: opts.description,
+        visibility: "public",
+      },
+    });
+
+    updateVault((prev) => ({
+      ...prev,
+      joinedPublicSpaces: Array.from(new Set([...prev.joinedPublicSpaces, spaceId])),
+      pinnedSpaceIds: Array.from(new Set([...prev.pinnedSpaceIds, spaceId])),
+    }));
+    setView({ kind: "server", spaceId });
+  };
+
+  const handleJoinPublicSpace = async (spaceId: string) => {
+    if (!client) return;
+    await client.collection("space_governance").put({
+      spaceId,
+      action: "member.join",
+      data: { action: "member.join", spaceId },
+    });
+    updateVault((prev) => ({
+      ...prev,
+      joinedPublicSpaces: Array.from(new Set([...prev.joinedPublicSpaces, spaceId])),
+    }));
+    setView({ kind: "server", spaceId });
+  };
+
+  const handleJoinPrivateInvite = async (token: string) => {
+    if (!client) return;
+    const payload = verifyInviteToken(token);
+    if (payload.kind !== "space") {
+      throw new Error("Invite token is not a server invite.");
+    }
+    if (payload.keyring) {
+      const rec: LocalPrivateSpaceRecord = {
+        spaceId: payload.targetId,
+        name: payload.name,
+        keyring: payload.keyring,
+        joinedAt: Date.now(),
+      };
+      updateVault((prev) => ({
+        ...prev,
+        privateSpaces: { ...prev.privateSpaces, [payload.targetId]: rec },
+      }));
+    } else {
+      updateVault((prev) => ({
+        ...prev,
+        joinedPublicSpaces: Array.from(
+          new Set([...prev.joinedPublicSpaces, payload.targetId]),
+        ),
+      }));
+    }
+    setView({ kind: "server", spaceId: payload.targetId });
+  };
+
+  const myDisplayName =
+    myProfile?.displayName || (pubkey ? `Peer ${shortKey(pubkey)}` : "Peer");
+
   return (
     <div className="min-h-screen bg-[#09090b] text-zinc-100">
       {/* TOP INFRASTRUCTURE NAVIGATION BAR */}
       <header className="sticky top-0 z-30 border-b border-zinc-800 bg-[#09090b]/95 backdrop-blur">
-        <div className="mx-auto max-w-7xl px-4 h-14 flex items-center justify-between gap-4">
+        <div className="mx-auto max-w-[1440px] px-4 h-14 flex items-center justify-between gap-4">
           {/* Brand Wordmark */}
           <div className="flex items-center gap-5 min-w-0">
             <button
@@ -936,8 +1265,8 @@ export function MicroblogApp() {
                 <span className="font-mono text-sm font-bold tracking-[0.14em] text-zinc-100">
                   TAIINET
                 </span>
-                <span className="hidden sm:inline font-mono text-[10px] text-zinc-500 border border-zinc-800 px-1.5 py-0.5">
-                  v0.1
+                <span className="hidden sm:inline font-mono text-[10px] text-emerald-400 border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5">
+                  v0.2
                 </span>
               </div>
             </button>
@@ -956,6 +1285,50 @@ export function MicroblogApp() {
               >
                 <Globe className="h-3.5 w-3.5" />
                 Live Network
+              </button>
+              <button
+                type="button"
+                data-testid="nav-messages"
+                onClick={() => setView({ kind: "messages" })}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 font-mono text-xs transition whitespace-nowrap ${
+                  view.kind === "messages"
+                    ? "bg-zinc-900 text-zinc-100 border border-zinc-700"
+                    : "text-zinc-400 hover:text-zinc-100 border border-transparent"
+                }`}
+              >
+                <MessageSquare className="h-3.5 w-3.5" />
+                DMs &amp; Groups
+              </button>
+              <button
+                type="button"
+                data-testid="nav-stages"
+                onClick={() => setView({ kind: "stages" })}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 font-mono text-xs transition whitespace-nowrap ${
+                  view.kind === "stages"
+                    ? "bg-zinc-900 text-zinc-100 border border-zinc-700"
+                    : "text-zinc-400 hover:text-zinc-100 border border-transparent"
+                }`}
+              >
+                <Radio className="h-3.5 w-3.5 text-emerald-400" />
+                Stages
+                {liveGlobalStagesCount > 0 && (
+                  <span className="bg-emerald-500/20 text-emerald-300 px-1 text-[10px]">
+                    {liveGlobalStagesCount}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                data-testid="nav-browse-servers"
+                onClick={() => setView({ kind: "browse" })}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 font-mono text-xs transition whitespace-nowrap ${
+                  view.kind === "browse"
+                    ? "bg-zinc-900 text-zinc-100 border border-zinc-700"
+                    : "text-zinc-400 hover:text-zinc-100 border border-transparent"
+                }`}
+              >
+                <Compass className="h-3.5 w-3.5" />
+                Servers
               </button>
               <button
                 type="button"
@@ -994,14 +1367,14 @@ export function MicroblogApp() {
                 }`}
               >
                 <Terminal className="h-3.5 w-3.5" />
-                Agent Skills
+                Skills
               </button>
             </nav>
           </div>
 
           {/* Right Live Status + Import Action */}
           <div className="flex items-center gap-2.5 shrink-0">
-            <div className="hidden md:flex items-center gap-2 border border-zinc-800 bg-[#0e0e11] px-2.5 py-1 font-mono text-[11px] text-zinc-400 tabular-nums">
+            <div className="hidden xl:flex items-center gap-2 border border-zinc-800 bg-[#0e0e11] px-2.5 py-1 font-mono text-[11px] text-zinc-400 tabular-nums">
               <span
                 className={`h-1.5 w-1.5 rounded-full ${
                   (stats?.webrtcPeers ?? 0) > 0 || totalConnectedSeeders > 0
@@ -1027,7 +1400,130 @@ export function MicroblogApp() {
         </div>
       </header>
 
-      {/* FULL-WIDTH VIEWS: ARCHITECTURE & AGENT SKILLS */}
+      {/* MAIN SHELL: DISCORD-STYLE SERVER RAIL + ACTIVE WORKSPACE */}
+      <div className="flex min-h-[calc(100vh-3.5rem)]">
+        {/* LEFT SERVER & WORKSPACE RAIL */}
+        <nav
+          data-testid="server-rail"
+          className="hidden sm:flex flex-col items-center gap-2 w-14 shrink-0 border-r border-zinc-800 bg-[#070709] py-3"
+        >
+          <button
+            type="button"
+            data-testid="rail-home"
+            onClick={() => setView({ kind: "global" })}
+            title="Home — Public Feed & Following"
+            className={`h-10 w-10 flex items-center justify-center border transition ${
+              isFeedView
+                ? "bg-zinc-100 text-zinc-950 border-zinc-100"
+                : "bg-[#0e0e11] text-zinc-400 border-zinc-800 hover:border-zinc-600 hover:text-zinc-100"
+            }`}
+          >
+            <Globe className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
+            data-testid="rail-messages"
+            onClick={() => setView({ kind: "messages" })}
+            title="Encrypted 1:1 DMs & Group Chats"
+            className={`h-10 w-10 flex items-center justify-center border transition relative ${
+              view.kind === "messages"
+                ? "bg-zinc-100 text-zinc-950 border-zinc-100"
+                : "bg-[#0e0e11] text-zinc-400 border-zinc-800 hover:border-zinc-600 hover:text-zinc-100"
+            }`}
+          >
+            <MessageSquare className="h-4 w-4" />
+            {(vault.dmPeers.length > 0 ||
+              Object.keys(vault.groupChats).length > 0) && (
+              <span className="absolute -top-1 -right-1 h-2 w-2 rounded-full bg-emerald-400" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            data-testid="rail-stages"
+            onClick={() => setView({ kind: "stages" })}
+            title="Global Stages (Voice, Webcam, Screen Share)"
+            className={`h-10 w-10 flex items-center justify-center border transition relative ${
+              view.kind === "stages"
+                ? "bg-zinc-100 text-zinc-950 border-zinc-100"
+                : "bg-[#0e0e11] text-emerald-400 border-zinc-800 hover:border-zinc-600"
+            }`}
+          >
+            <Radio className="h-4 w-4" />
+            {liveGlobalStagesCount > 0 && (
+              <span className="absolute -top-1 -right-1 h-4 min-w-[16px] px-1 bg-emerald-400 text-zinc-950 font-mono text-[9px] font-bold flex items-center justify-center">
+                {liveGlobalStagesCount}
+              </span>
+            )}
+          </button>
+
+          <div className="w-7 h-px bg-zinc-800 my-1" />
+
+          {/* Joined Public Servers */}
+          {vault.joinedPublicSpaces.map((sid) => {
+            const meta = publicSpaceMap.get(sid);
+            const label = meta?.name ?? sid;
+            const active = view.kind === "server" && view.spaceId === sid;
+            return (
+              <button
+                key={sid}
+                type="button"
+                data-testid={`rail-server-${sid}`}
+                onClick={() => setView({ kind: "server", spaceId: sid })}
+                title={label}
+                className={`h-10 w-10 flex items-center justify-center font-mono text-xs font-bold border transition ${
+                  active
+                    ? "bg-zinc-100 text-zinc-950 border-zinc-100"
+                    : "bg-[#0e0e11] text-zinc-200 border-zinc-800 hover:border-zinc-500"
+                }`}
+              >
+                {label.slice(0, 2).toUpperCase()}
+              </button>
+            );
+          })}
+
+          {/* Joined Private E2EE Servers */}
+          {Object.values(vault.privateSpaces).map((ps) => {
+            const active =
+              view.kind === "server" && view.spaceId === ps.spaceId;
+            return (
+              <button
+                key={ps.spaceId}
+                type="button"
+                data-testid={`rail-server-${ps.spaceId}`}
+                onClick={() => setView({ kind: "server", spaceId: ps.spaceId })}
+                title={`${ps.name} (Private E2EE)`}
+                className={`h-10 w-10 flex items-center justify-center font-mono text-xs font-bold border transition relative ${
+                  active
+                    ? "bg-zinc-100 text-zinc-950 border-zinc-100"
+                    : "bg-[#0e0e11] text-emerald-300 border-emerald-500/30 hover:border-emerald-400"
+                }`}
+              >
+                {ps.name.slice(0, 2).toUpperCase()}
+                <Lock className="h-2.5 w-2.5 absolute bottom-0.5 right-0.5 text-emerald-400" />
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            data-testid="rail-browse-servers"
+            onClick={() => setView({ kind: "browse" })}
+            title="Browse, Create, or Join Servers"
+            className={`h-10 w-10 flex items-center justify-center border border-dashed transition ${
+              view.kind === "browse"
+                ? "bg-zinc-100 text-zinc-950 border-zinc-100"
+                : "bg-[#0e0e11] text-zinc-400 border-zinc-700 hover:border-emerald-400 hover:text-emerald-400"
+            }`}
+          >
+            <Plus className="h-4 w-4" />
+          </button>
+        </nav>
+
+        {/* ACTIVE WORKSPACE CONTENT */}
+        <div className="flex-1 min-w-0">
+      {/* FULL-WIDTH VIEWS: ARCHITECTURE, SKILLS, MESSAGES, STAGES, BROWSE, SERVER */}
       {view.kind === "architecture" ? (
         <div className="mx-auto max-w-6xl px-4 py-6">
           <ArchitecturePanel
@@ -1041,8 +1537,77 @@ export function MicroblogApp() {
         <div className="mx-auto max-w-6xl px-4 py-6">
           <SkillsPanel />
         </div>
+      ) : view.kind === "messages" && client ? (
+        <div className="mx-auto max-w-6xl px-4 py-6">
+          <MessagesPanel
+            client={client}
+            pubkey={pubkey}
+            vault={vault}
+            onUpdateVault={updateVault}
+            profileMap={profileMap}
+            handleOwnerMap={handleOwnerMap}
+            verifiedHandleByPubkey={verifiedHandleByPubkey}
+            initialTarget={view.initialTarget}
+          />
+        </div>
+      ) : view.kind === "stages" && client ? (
+        <div className="mx-auto max-w-6xl px-4 py-6">
+          <GlobalStagesPanel
+            client={client}
+            pubkey={pubkey}
+            displayName={myDisplayName}
+            stages={stages}
+            follows={follows}
+            profileMap={profileMap}
+            handleOwnerMap={handleOwnerMap}
+          />
+        </div>
+      ) : view.kind === "browse" ? (
+        <div className="mx-auto max-w-6xl px-4 py-6">
+          <BrowseServersPanel
+            publicSpaces={publicSpaces}
+            joinedPublicSpaceIds={vault.joinedPublicSpaces}
+            privateSpaceCount={Object.keys(vault.privateSpaces).length}
+            onCreateSpace={handleCreateSpace}
+            onJoinPublicSpace={handleJoinPublicSpace}
+            onOpenSpace={(spaceId) => setView({ kind: "server", spaceId })}
+            onJoinPrivateInvite={handleJoinPrivateInvite}
+          />
+        </div>
+      ) : view.kind === "server" && client ? (
+        <div className="mx-auto max-w-7xl px-4 py-5">
+          <ServerWorkspace
+            client={client}
+            spaceId={view.spaceId}
+            pubkey={pubkey}
+            displayName={myDisplayName}
+            vault={vault}
+            onUpdateVault={updateVault}
+            profileMap={profileMap}
+            verifiedHandleByPubkey={verifiedHandleByPubkey}
+          />
+        </div>
       ) : (
         <div className="mx-auto max-w-7xl px-4 py-5 space-y-5">
+          {/* LIVE GLOBAL STAGE NOTIFICATION BAR ON HOME */}
+          {isFeedView && liveGlobalStagesCount > 0 && (
+            <div className="border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-mono text-xs text-emerald-300">
+                <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+                <span>
+                  {liveGlobalStagesCount} LIVE GLOBAL{" "}
+                  {liveGlobalStagesCount === 1 ? "STAGE" : "STAGES"} ON AIR
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setView({ kind: "stages" })}
+                className="bg-zinc-100 px-3 py-1 font-mono text-[11px] font-semibold text-zinc-950 hover:bg-white"
+              >
+                Tune In Over WebRTC →
+              </button>
+            </div>
+          )}
           {/* LANDING MANIFESTO BANNER (shown on live feed, dismissible) */}
           {isFeedView && showLandingHero && (
             <section
@@ -1434,6 +1999,15 @@ export function MicroblogApp() {
                   pubkey={pubkey}
                   stats={stats}
                   pinnedTags={pinnedTags}
+                  pinnedSpaces={vault.pinnedSpaceIds.map((sid) => {
+                    const priv = vault.privateSpaces[sid];
+                    const pub = publicSpaceMap.get(sid);
+                    return {
+                      spaceId: sid,
+                      name: priv?.name ?? pub?.name ?? sid,
+                      spec: priv ? `${sid}:${priv.keyring.topicId}` : sid,
+                    };
+                  })}
                   onAddPinnedTag={handleAddPinnedTag}
                   onRemovePinnedTag={handleRemovePinnedTag}
                   customSeeders={customSeeders}
@@ -1565,26 +2139,50 @@ export function MicroblogApp() {
                             </div>
                           </div>
                           {view.pubkey !== pubkey && (
-                            <button
-                              type="button"
-                              data-testid="btn-toggle-follow"
-                              onClick={() => handleToggleFollow(view.pubkey)}
-                              className={`ml-2 inline-flex items-center gap-1 px-2.5 py-1 font-mono text-[11px] font-medium transition ${
-                                myFollowingPubkeys.includes(view.pubkey)
-                                  ? "border border-zinc-700 bg-zinc-900 text-zinc-200 hover:border-rose-500/50 hover:text-rose-300"
-                                  : "bg-zinc-100 text-zinc-950 hover:bg-white"
-                              }`}
-                            >
-                              {myFollowingPubkeys.includes(view.pubkey) ? (
-                                <>
-                                  <UserCheck className="h-3 w-3" /> Following
-                                </>
-                              ) : (
-                                <>
-                                  <UserPlus className="h-3 w-3" /> Follow
-                                </>
-                              )}
-                            </button>
+                            <div className="ml-2 flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                data-testid="btn-toggle-follow"
+                                onClick={() => handleToggleFollow(view.pubkey)}
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 font-mono text-[11px] font-medium transition ${
+                                  myFollowingPubkeys.includes(view.pubkey)
+                                    ? "border border-zinc-700 bg-zinc-900 text-zinc-200 hover:border-rose-500/50 hover:text-rose-300"
+                                    : "bg-zinc-100 text-zinc-950 hover:bg-white"
+                                }`}
+                              >
+                                {myFollowingPubkeys.includes(view.pubkey) ? (
+                                  <>
+                                    <UserCheck className="h-3 w-3" /> Following
+                                  </>
+                                ) : (
+                                  <>
+                                    <UserPlus className="h-3 w-3" /> Follow
+                                  </>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                data-testid="btn-dm-profile-user"
+                                onClick={() => {
+                                  updateVault((prev) => ({
+                                    ...prev,
+                                    dmPeers: Array.from(
+                                      new Set([view.pubkey, ...prev.dmPeers]),
+                                    ),
+                                  }));
+                                  setView({
+                                    kind: "messages",
+                                    initialTarget: {
+                                      kind: "dm",
+                                      peerPubkey: view.pubkey,
+                                    },
+                                  });
+                                }}
+                                className="inline-flex items-center gap-1 border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-mono text-[11px] text-emerald-400 hover:border-zinc-500"
+                              >
+                                <Lock className="h-3 w-3" /> Message
+                              </button>
+                            </div>
                           )}
                         </div>
                       )}
@@ -2111,6 +2709,8 @@ export function MicroblogApp() {
           </div>
         </div>
       )}
+        </div>
+      </div>
 
       {showSocialImport && client && (
         <SocialImportModal

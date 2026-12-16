@@ -718,6 +718,24 @@ export class TaiiServer {
         break;
       }
 
+      case FrameType.Ephemeral: {
+        // Ephemeral frames are NEVER stored in SQLite (0 bytes persistence growth)
+        if (frame.to) {
+          const target = this.clientsByPeerId.get(frame.to);
+          if (target) {
+            this.sendFrame(target, frame);
+          }
+        } else {
+          for (const other of this.clients.values()) {
+            if (other.connId === session.connId) continue;
+            if (other.topics.has("*") || other.topics.has(frame.topic)) {
+              this.sendFrame(other, frame);
+            }
+          }
+        }
+        break;
+      }
+
       default:
         break;
     }

@@ -34,6 +34,7 @@ import {
   type StorageUsage,
 } from "@taiinet/storage";
 import {
+  type EphemeralHandler,
   MeshNode,
   type MeshStats,
   type PeerGuardConfig,
@@ -582,6 +583,18 @@ export class TaiiNetClient<TSchema extends TaiiSchema> {
 
   getRelays(): RelayInfo[] {
     return this.mesh.getRelays();
+  }
+
+  getPeerId(): string {
+    return this.mesh.peerId;
+  }
+
+  publishEphemeral(topic: string, payload: unknown, toPeerId?: string): void {
+    this.mesh.publishEphemeral(topic, payload, toPeerId);
+  }
+
+  onEphemeral(topic: string, handler: EphemeralHandler): () => void {
+    return this.mesh.onEphemeral(topic, handler);
   }
 
   async getStorageUsage(): Promise<StorageUsage> {
