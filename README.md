@@ -12,7 +12,35 @@
 - **`packages/server` (`@taiinet/server`)**: Unified Bun & Node 22+ server (`taiinet serve`) combining WebRTC signaling, WebSocket relay fallback, `--pin` / `--pin-identity` SQLite persistence, `--peer` server-to-server peering, and `taiinet setup-systemd` for 24/7 Linux background seeders.
 - **`packages/vercel` (`@taiinet/vercel`)**: Vercel-native serverless transport & rolling-window persistence adapter (`createNextRouteHandlers()`). Auto-detects **Upstash Redis / Vercel KV** (`UPSTASH_REDIS_REST_URL` / `KV_REST_API_URL`) and optional **Vercel Blob** (`BLOB_READ_WRITE_TOKEN`) to stay comfortably within free-tier limits while relying on browsers and user-hosted nodes for infinite long-tail archives — or runs with zero external services via an in-memory rolling fallback.
 - **`packages/taiinet` (`taiinet`)**: Public reactive database SDK (`createTaiiNet`, `defineSchema`, `defineCollection`, `put`/`patch`/`delete`/`query`/`watch`, `putBlob`/`getBlob`).
-- **`apps/microblog`**: Flagship Next.js decentralized microblog with first-claim-wins handle registration, profile pictures & file/image attachments, clean read-only network status, and a dedicated **Hosting & Nodes** manager.
+- **`apps/microblog`**: Flagship Next.js live network landing page & decentralized microblog featuring the Architecture & Vision manifesto, Agent Skills hub, first-claim-wins handle registration, profile pictures & inline video/image/file attachments, live search, 1-click Bluesky/Mastodon import, read-only Mesh Telemetry, and a dedicated **Hosting & Nodes** manager.
+- **`skills/`**: 5 production [Agent Skills](https://agentskills.io) (`SKILL.md`) teaching AI coding agents how to build on TaiiNet, migrate existing apps off traditional databases, offload bandwidth via P2P asset distribution & daisy-chained streaming, enforce democratic omission security, and deploy on Vercel free tier + 24/7 systemd seeders.
+
+## Agent Skills (Install into Any AI Coding Harness)
+
+Teach Claude Code, Cursor, Antigravity, Codex, OpenCode, or Windsurf to build production TaiiNet apps right on the first try:
+
+```bash
+# Universal (auto-detects installed agent harnesses)
+npx skills add Taiiwo/TaiiNet
+
+# Specific harnesses
+npx skills add Taiiwo/TaiiNet -a claude-code
+npx skills add Taiiwo/TaiiNet -a cursor
+npx skills add Taiiwo/TaiiNet -a codex
+
+# Antigravity / macOS / Linux (zero-Node shell installer)
+curl -fsSL https://raw.githubusercontent.com/Taiiwo/TaiiNet/master/skills/install.sh | sh -s -- --target antigravity
+
+# Windows PowerShell
+irm https://raw.githubusercontent.com/Taiiwo/TaiiNet/master/skills/install.ps1 | iex
+```
+
+Included skills:
+- [`skills/taiinet-build-app/SKILL.md`](./skills/taiinet-build-app/SKILL.md) — Schema design, deterministic index routing, reactive `watch()`, and media attachments
+- [`skills/taiinet-replace-persistence/SKILL.md`](./skills/taiinet-replace-persistence/SKILL.md) — Replacing Postgres/Supabase/Firebase/Prisma in existing apps with client-side TaiiNet
+- [`skills/taiinet-p2p-asset-distribution/SKILL.md`](./skills/taiinet-p2p-asset-distribution/SKILL.md) — Offloading CDN/server bandwidth via WebRTC chunk seeding & daisy-chained streaming
+- [`skills/taiinet-security-and-validation/SKILL.md`](./skills/taiinet-security-and-validation/SKILL.md) — Democratic omission validation, PeerGuard anti-Sybil budgets, and multi-hop metadata privacy
+- [`skills/taiinet-deploy-and-seeders/SKILL.md`](./skills/taiinet-deploy-and-seeders/SKILL.md) — Vercel free-tier rolling windows (Upstash + Blob), zero-server discovery, and `systemd` seeders
 
 ## Deploy to Vercel (Zero-Config + Optional Free Upstash / Blob)
 
@@ -50,6 +78,6 @@ bun run typecheck
 # Production Next.js build
 bun run build:microblog
 
-# End-to-end Playwright browser tests (P1-E1..P1-E7)
+# End-to-end Playwright browser tests (P1-E1..P1-E11)
 bun run test:e2e
 ```

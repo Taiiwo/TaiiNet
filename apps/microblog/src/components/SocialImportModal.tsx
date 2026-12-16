@@ -1,12 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import {
-  CheckCircle2,
-  CloudDownload,
-  Loader2,
-  X,
-} from "lucide-react";
+import { CheckCircle2, CloudDownload, Loader2, X } from "lucide-react";
 import type { BlobManifest, TaiiNetClient } from "taiinet";
 import type { MicroblogSchema } from "@/lib/schema";
 
@@ -51,7 +46,12 @@ export function SocialImportModal({ client, onClose }: SocialImportModalProps) {
       );
       const data = (await res.json()) as {
         error?: string;
-        profile?: { displayName: string; handle: string; bio: string; avatarUrl?: string };
+        profile?: {
+          displayName: string;
+          handle: string;
+          bio: string;
+          avatarUrl?: string;
+        };
         posts?: ImportedSocialPost[];
       };
 
@@ -90,7 +90,12 @@ export function SocialImportModal({ client, onClose }: SocialImportModalProps) {
               );
               if (!mRes.ok) continue;
               const bytes = new Uint8Array(await mRes.arrayBuffer());
-              if (bytes.byteLength === 0 || bytes.byteLength > 8 * 1024 * 1024) continue;
+              if (
+                bytes.byteLength === 0 ||
+                bytes.byteLength > 8 * 1024 * 1024
+              ) {
+                continue;
+              }
               const manifest = await client.putBlob(bytes, {
                 name: m.name,
                 mimeType: mRes.headers.get("content-type") || m.mimeType,
@@ -134,20 +139,18 @@ export function SocialImportModal({ client, onClose }: SocialImportModalProps) {
   return (
     <div
       data-testid="social-import-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4"
     >
-      <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
+      <div className="w-full max-w-md border border-zinc-700 bg-[#0e0e11] shadow-2xl">
+        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
           <div className="flex items-center gap-2.5">
-            <div className="h-8 w-8 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center">
-              <CloudDownload className="h-4 w-4 text-cyan-400" />
-            </div>
+            <CloudDownload className="h-4 w-4 text-emerald-400 shrink-0" />
             <div>
-              <h2 className="text-sm font-semibold text-slate-100">
-                Import Posts (1-Click)
+              <h2 className="text-sm font-semibold text-zinc-100">
+                Import Public Feed
               </h2>
-              <p className="text-[11px] text-slate-400">
-                Pull your public posts & media from Bluesky or Mastodon
+              <p className="font-mono text-[11px] text-zinc-500">
+                Sign &amp; re-publish posts + media from Bluesky or Mastodon
               </p>
             </div>
           </div>
@@ -155,14 +158,14 @@ export function SocialImportModal({ client, onClose }: SocialImportModalProps) {
             type="button"
             onClick={onClose}
             disabled={loading}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            className="p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 transition"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         <form onSubmit={handleImport} className="p-5 space-y-4">
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-2 gap-px bg-zinc-800 border border-zinc-800">
             <button
               type="button"
               data-testid="tab-import-bluesky"
@@ -170,10 +173,10 @@ export function SocialImportModal({ client, onClose }: SocialImportModalProps) {
                 setPlatform("bluesky");
                 setError(null);
               }}
-              className={`rounded-xl px-3 py-2 text-xs font-semibold border transition ${
+              className={`px-3 py-2 font-mono text-xs font-medium transition ${
                 platform === "bluesky"
-                  ? "bg-cyan-500/15 border-cyan-500/40 text-cyan-300"
-                  : "bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200"
+                  ? "bg-zinc-100 text-zinc-950"
+                  : "bg-[#09090b] text-zinc-400 hover:text-zinc-200"
               }`}
             >
               Bluesky
@@ -185,10 +188,10 @@ export function SocialImportModal({ client, onClose }: SocialImportModalProps) {
                 setPlatform("mastodon");
                 setError(null);
               }}
-              className={`rounded-xl px-3 py-2 text-xs font-semibold border transition ${
+              className={`px-3 py-2 font-mono text-xs font-medium transition ${
                 platform === "mastodon"
-                  ? "bg-indigo-500/15 border-indigo-500/40 text-indigo-300"
-                  : "bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200"
+                  ? "bg-zinc-100 text-zinc-950"
+                  : "bg-[#09090b] text-zinc-400 hover:text-zinc-200"
               }`}
             >
               Mastodon
@@ -196,7 +199,7 @@ export function SocialImportModal({ client, onClose }: SocialImportModalProps) {
           </div>
 
           <div className="space-y-1.5">
-            <label className="text-xs text-slate-300 font-medium">
+            <label className="font-mono text-[11px] uppercase tracking-wider text-zinc-400">
               {platform === "bluesky" ? "Bluesky handle" : "Mastodon handle"}
             </label>
             <input
@@ -209,24 +212,24 @@ export function SocialImportModal({ client, onClose }: SocialImportModalProps) {
               }
               value={handle}
               onChange={(e) => setHandle(e.target.value)}
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
+              className="w-full border border-zinc-800 bg-[#09090b] px-3 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-500 focus:outline-none"
             />
           </div>
 
-          <div className="flex items-center justify-between gap-3 text-xs text-slate-300">
+          <div className="flex items-center justify-between gap-3 text-xs text-zinc-300">
             <label className="inline-flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
                 checked={includeMedia}
                 onChange={(e) => setIncludeMedia(e.target.checked)}
-                className="accent-cyan-500"
+                className="accent-emerald-400"
               />
-              Import images & videos
+              Chunk &amp; seed images/videos
             </label>
             <select
               value={limit}
               onChange={(e) => setLimit(Number(e.target.value))}
-              className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200"
+              className="border border-zinc-800 bg-[#09090b] px-2 py-1 font-mono text-xs text-zinc-200 focus:border-zinc-500 focus:outline-none"
             >
               <option value={10}>Latest 10</option>
               <option value={20}>Latest 20</option>
@@ -237,7 +240,7 @@ export function SocialImportModal({ client, onClose }: SocialImportModalProps) {
           {error && (
             <div
               data-testid="social-import-error"
-              className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
+              className="border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
             >
               {error}
             </div>
@@ -246,25 +249,30 @@ export function SocialImportModal({ client, onClose }: SocialImportModalProps) {
           {result && (
             <div
               data-testid="social-import-result"
-              className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200 space-y-1"
+              className="border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200 space-y-1"
             >
               <div className="inline-flex items-center gap-1.5 font-semibold text-emerald-300">
-                <CheckCircle2 className="h-4 w-4" /> Imported from {result.accountName}
+                <CheckCircle2 className="h-4 w-4" /> Imported from{" "}
+                {result.accountName}
               </div>
-              <div>
-                {result.imported} posts signed & published
-                {result.mediaCount > 0 ? ` · ${result.mediaCount} media blobs` : ""}
-                {result.skipped > 0 ? ` · ${result.skipped} duplicates skipped` : ""}
+              <div className="font-mono text-[11px]">
+                {result.imported} signed &amp; published
+                {result.mediaCount > 0
+                  ? ` · ${result.mediaCount} blobs seeded`
+                  : ""}
+                {result.skipped > 0
+                  ? ` · ${result.skipped} duplicates skipped`
+                  : ""}
               </div>
             </div>
           )}
 
-          <div className="flex justify-end gap-2 pt-1">
+          <div className="flex justify-end gap-2 pt-2 border-t border-zinc-800">
             <button
               type="button"
               onClick={onClose}
               disabled={loading}
-              className="rounded-xl border border-slate-700 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
+              className="border border-zinc-700 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-800 transition"
             >
               {result ? "Done" : "Cancel"}
             </button>
@@ -272,7 +280,7 @@ export function SocialImportModal({ client, onClose }: SocialImportModalProps) {
               type="submit"
               data-testid="btn-run-social-import"
               disabled={loading || !handle.trim()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400 disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-white disabled:opacity-40 transition"
             >
               {loading ? (
                 <>

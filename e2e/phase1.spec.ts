@@ -826,3 +826,60 @@ test("P1-E10: Peer-assisted WebRTC signaling (PEX) — A and C negotiate a direc
     await sig2.kill();
   }
 });
+
+test("P1-E11: Landing hero, Architecture manifesto, and Agent Skills hub with cross-harness install commands", async ({
+  browser,
+}) => {
+  const ctx = await browser.newContext();
+  const page = await ctx.newPage();
+
+  try {
+    await page.goto(appServer.url);
+
+    // Default live network view shows the concise landing manifesto hero above the live feed
+    await expect(page.getByTestId("landing-hero")).toBeVisible();
+    await expect(page.getByTestId("landing-hero")).toContainText(
+      "This page is the database",
+    );
+
+    // Navigate to Architecture & Vision manifesto
+    await page.getByTestId("nav-architecture").click();
+    await expect(page.getByTestId("architecture-panel")).toBeVisible();
+    await expect(page.getByTestId("architecture-panel")).toContainText(
+      "Democratic App Architecture",
+    );
+    await expect(page.getByTestId("architecture-panel")).toContainText(
+      "Self-Healing Daisy-Chained Mesh",
+    );
+
+    // Navigate to Agent Skills hub and verify cross-harness install commands
+    await page.getByTestId("nav-skills").click();
+    await expect(page.getByTestId("skills-panel")).toBeVisible();
+    await expect(page.getByTestId("skill-install-command")).toContainText(
+      "npx skills add Taiiwo/TaiiNet",
+    );
+
+    await page.getByTestId("skill-harness-claude").click();
+    await expect(page.getByTestId("skill-install-command")).toContainText(
+      "-a claude-code",
+    );
+
+    await page.getByTestId("skill-harness-powershell").click();
+    await expect(page.getByTestId("skill-install-command")).toContainText(
+      "skills/install.ps1",
+    );
+
+    await expect(
+      page.getByTestId("skill-card-taiinet-replace-persistence"),
+    ).toBeVisible();
+    await expect(
+      page.getByTestId("skill-card-taiinet-p2p-asset-distribution"),
+    ).toBeVisible();
+
+    // Return cleanly to Live Network feed
+    await page.getByTestId("nav-live-network").click();
+    await expect(page.getByTestId("feed-list")).toBeVisible();
+  } finally {
+    await ctx.close();
+  }
+});
