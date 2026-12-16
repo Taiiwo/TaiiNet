@@ -5,6 +5,7 @@ import { Globe, Lock, Plus, Radio, Users } from "lucide-react";
 import {
   type MaterializedDoc,
   randomLocalId,
+  type StageRole,
   type TaiiNetClient,
 } from "taiinet";
 import { StageRoomPanel } from "@/components/StageRoomPanel";
@@ -26,6 +27,7 @@ interface GlobalStagesPanelProps {
   follows: MaterializedDoc<FollowPayload>[];
   profileMap: Map<string, MaterializedDoc<ProfilePayload>>;
   handleOwnerMap: Map<string, string>;
+  defaultRebroadcastSlots?: number;
 }
 
 export function GlobalStagesPanel({
@@ -36,8 +38,12 @@ export function GlobalStagesPanel({
   follows,
   profileMap,
   handleOwnerMap,
+  defaultRebroadcastSlots = 3,
 }: GlobalStagesPanelProps) {
-  const [activeStageId, setActiveStageId] = useState<string | null>(null);
+  const [activeStageSelection, setActiveStageSelection] = useState<{
+    stageId: string;
+    initialRole: StageRole;
+  } | null>(null);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [access, setAccess] = useState<StageAccessScope>("public");
@@ -45,7 +51,6 @@ export function GlobalStagesPanel({
   const [allowAudience, setAllowAudience] = useState(true);
   const [creating, setCreating] = useState(false);
 
-  // People I follow & people who follow me
   const myFollowingSet = useMemo(
     () =>
       new Set(
@@ -60,11 +65,9 @@ export function GlobalStagesPanel({
     if (stage.invitedPubkeys?.includes(pubkey)) return true;
     if (stage.access === "public") return true;
     if (stage.access === "followers") {
-      // Only people who follow the host
       return myFollowingSet.has(stage.hostPubkey);
     }
     if (stage.access === "following") {
-      // Only people the host follows
       return follows.some(
         (f) => f.pubkey === stage.hostPubkey && f.targetPubkey === pubkey,
       );
@@ -75,14 +78,16 @@ export function GlobalStagesPanel({
   const liveGlobalStages = useMemo(
     () =>
       stages.filter(
-        (s) =>
-          s.scope === "global" && s.status === "live" && canAccessStage(s),
+        (s) => s.scope === "global" && s.status === "live" && canAccessStage(s),
       ),
     [stages, follows, pubkey, myFollowingSet],
   );
 
-  const activeStage =
-    liveGlobalStages.find((s) => s.stageId === activeStageId) ?? null;
+  const activeStage = activeStageSelection
+    ? (liveGlobalStages.find(
+        (s) => s.stageId === activeStageSelection.stageId,
+      ) ?? null)
+    : null;
 
   const handleStartStage = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -120,7 +125,8 @@ export function GlobalStagesPanel({
       setTitle("");
       setDescription("");
       setInviteHandlesInput("");
-      setActiveStageId(stageId);
+      // Host enters standalone stage immediately as Speaker
+      setActiveStageSelection({ stageId, initialRole: "speaker" });
     } finally {
       setCreating(false);
     }
@@ -137,7 +143,7 @@ export function GlobalStagesPanel({
       },
       { entityId: stage.entityId },
     );
-    setActiveStageId(null);
+    setActiveStageSelection(null);
   };
 
   const handlePromoteSpeaker = async (
@@ -158,36 +164,40 @@ export function GlobalStagesPanel({
     );
   };
 
-  return (
-    <div data-testid="global-stages-panel" className="space-y-6 pb-12">
-      {/* Active Stage Room */}
-      {activeStage && (
-        <StageRoomPanel
-          client={client}
-          roomId={activeStage.stageId}
-          title={activeStage.title}
-          subtitle={`Global Stage · Access: ${activeStage.access.toUpperCase()} · Host: ${profileMap.get(activeStage.hostPubkey)?.displayName ?? shortKey(activeStage.hostPubkey)}`}
-          pubkey={pubkey}
-          displayName={displayName}
-          canSpeak={
-            activeStage.hostPubkey === pubkey ||
-            (activeStage.speakerPubkeys ?? []).includes(pubkey)
-          }
-          canVideo={
-            activeStage.hostPubkey === pubkey ||
-            (activeStage.speakerPubkeys ?? []).includes(pubkey)
-          }
-          allowAudience={activeStage.allowAudience}
-          isModerator={activeStage.hostPubkey === pubkey}
-          profileMap={profileMap}
-          onPromoteSpeaker={(targetPk, speak) =>
-            void handlePromoteSpeaker(activeStage, targetPk, speak)
-          }
-          onEndStage={() => void handleEndStage(activeStage)}
-          onClose={() => setActiveStageId(null)}
-        />
-      )}
+  // STANDALONE FULL-VIEWPORT TWITCH/MEETING STAGE VIEW
+  // Hides the Start Stage dialogue & directory completely while watching/broadcasting!
+  if (activeStage && activeStageSelection) {
+    const isPermittedSpeaker =
+      activeStage.hostPubkey === pubkey ||
+      (activeStage.speakerPubkeys ?? []).includes(pubkey);
 
+    return (
+      <StageRoomPanel
+        client={client}
+        roomId={activeStage.stageId}
+        title={activeStage.title}
+        subtitle={`Global Stage · Access: ${activeStage.access.toUpperCase()} · Host: ${profileMap.get(activeStage.hostPubkey)?.displayName ?? shortKey(activeStage.hostPubkey)}`}
+        pubkey={pubkey}
+        displayName={displayName}
+        canSpeak={isPermittedSpeaker}
+        canVideo={isPermittedSpeaker}
+        allowAudience={activeStage.allowAudience}
+        isModerator={activeStage.hostPubkey === pubkey}
+        autoJoinRole={activeStageSelection.initialRole}
+        defaultMaxChildren={defaultRebroadcastSlots}
+        standalone={true}
+        profileMap={profileMap}
+        onPromoteSpeaker={(targetPk, speak) =>
+          void handlePromoteSpeaker(activeStage, targetPk, speak)
+        }
+        onEndStage={() => void handleEndStage(activeStage)}
+        onClose={() => setActiveStageSelection(null)}
+      />
+    );
+  }
+
+  return (
+    <div data-testid="global-stages-panel" className="w-full px-5 py-5 space-y-6 pb-12">
       {/* Start a Global Stage */}
       <section className="border border-zinc-800 bg-[#0e0e11] p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
@@ -220,7 +230,9 @@ export function GlobalStagesPanel({
               className="border border-zinc-800 bg-[#09090b] px-3 py-2 font-mono text-xs text-zinc-200 focus:border-zinc-500 focus:outline-none"
             >
               <option value="public">Public (Anyone on TaiiNet)</option>
-              <option value="followers">Followers Only (People who follow you)</option>
+              <option value="followers">
+                Followers Only (People who follow you)
+              </option>
               <option value="following">People You Follow</option>
               <option value="invited">Invited Handles Only</option>
             </select>
@@ -252,7 +264,8 @@ export function GlobalStagesPanel({
                 onChange={(e) => setAllowAudience(e.target.checked)}
                 className="accent-emerald-400"
               />
-              Enable audience rebroadcasting (viewers daisy-chain streams downstream)
+              Enable audience rebroadcasting (viewers daisy-chain streams
+              downstream)
             </label>
             <button
               type="submit"
@@ -289,6 +302,7 @@ export function GlobalStagesPanel({
               const hostName =
                 profileMap.get(stage.hostPubkey)?.displayName ??
                 shortKey(stage.hostPubkey);
+              const isHost = stage.hostPubkey === pubkey;
               return (
                 <div
                   key={stage.stageId}
@@ -325,11 +339,17 @@ export function GlobalStagesPanel({
                   <button
                     type="button"
                     data-testid={`btn-open-stage-${stage.stageId}`}
-                    onClick={() => setActiveStageId(stage.stageId)}
+                    onClick={() =>
+                      setActiveStageSelection({
+                        stageId: stage.stageId,
+                        // Audience is default on Tune In (host rejoins as speaker)
+                        initialRole: isHost ? "speaker" : "audience",
+                      })
+                    }
                     className="inline-flex items-center gap-1.5 bg-zinc-100 px-3.5 py-1.5 font-mono text-xs font-semibold text-zinc-950 hover:bg-white transition"
                   >
                     <Radio className="h-3.5 w-3.5" />
-                    Tune In
+                    {isHost ? "Rejoin Broadcast" : "Tune In"}
                   </button>
                 </div>
               );

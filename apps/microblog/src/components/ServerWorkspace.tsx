@@ -1182,6 +1182,7 @@ export function ServerWorkspace({
   const renderCardTags = (
     msg: UnifiedChannelMessage,
     scope: string,
+    showAddButton = true,
   ) => {
     const tags = getEffectiveTags(msg);
     const editKey = `${scope}:${msg.entityId}`;
@@ -1238,7 +1239,7 @@ export function ServerWorkspace({
               className="w-20 border border-zinc-700 bg-[#09090b] px-1.5 py-0.5 font-mono text-[10px] text-zinc-100 focus:border-emerald-400 focus:outline-none"
             />
           </form>
-        ) : (
+        ) : showAddButton ? (
           <button
             type="button"
             data-testid={`btn-add-tag-${scope}-${msg.entityId}`}
@@ -1251,7 +1252,7 @@ export function ServerWorkspace({
           >
             <Tag className="h-2.5 w-2.5" /> +tag
           </button>
-        )}
+        ) : null}
       </div>
     );
   };
@@ -1498,14 +1499,14 @@ export function ServerWorkspace({
             No accessible channels in this server.
           </div>
         ) : activeChannel.kind === "voice" ? (
-          <div className="flex-1 min-w-0 h-full overflow-y-auto p-5">
+          <div className="flex-1 min-w-0 h-full overflow-hidden">
             <StageRoomPanel
               client={client}
               roomId={`space-${spaceId}-${activeChannel.id}`}
               title={`#${activeChannel.name} (${spaceState.name})`}
               subtitle={
                 activeChannel.allowAudience
-                  ? "Unified Voice & Stage · Non-whitelisted roles can join as rebroadcasting Audience"
+                  ? "Unified Voice & Stage · Non-whitelisted roles tune in as rebroadcasting Audience"
                   : "Voice Channel · Permitted speakers mesh directly over WebRTC"
               }
               pubkey={pubkey}
@@ -1517,6 +1518,12 @@ export function ServerWorkspace({
                 myChannelPerms,
                 Permissions.STAGE_MODERATOR,
               )}
+              autoJoinRole={
+                hasPermission(myChannelPerms, Permissions.SPEAK)
+                  ? "speaker"
+                  : "audience"
+              }
+              standalone={false}
               profileMap={profileMap}
               onPromoteSpeaker={(targetPk, speak) =>
                 void emitGovernance({
@@ -1869,6 +1876,20 @@ export function ServerWorkspace({
                               </div>
 
                               <div className="flex items-center gap-1.5 shrink-0">
+                                {!msg.threadId && (
+                                  <button
+                                    type="button"
+                                    data-testid={`btn-header-add-tag-${msg.entityId}`}
+                                    onClick={() => {
+                                      setTaggingCardId(`chat:${msg.entityId}`);
+                                      setTagInputDraft("");
+                                    }}
+                                    className="inline-flex items-center gap-0.5 font-mono text-[10px] text-zinc-500 hover:text-emerald-400 px-1.5 py-0.5 border border-transparent hover:border-zinc-800"
+                                    title="Tag this message/thread"
+                                  >
+                                    <Tag className="h-2.5 w-2.5" /> +tag
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   data-testid="btn-reply-channel-msg"
@@ -1921,24 +1942,31 @@ export function ServerWorkspace({
                               </div>
                             )}
 
-                            {/* Inline tags + thread badge */}
-                            {!msg.threadId && (
-                              <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                                {replies.length > 0 && (
-                                  <button
-                                    type="button"
-                                    data-testid={`btn-open-thread-${msg.entityId}`}
-                                    onClick={() => setOpenThreadId(msg.entityId)}
-                                    className="inline-flex items-center gap-1.5 border border-zinc-800 bg-[#09090b] px-2 py-0.5 font-mono text-[10px] text-emerald-400 hover:border-zinc-600"
-                                  >
-                                    <MessageSquare className="h-3 w-3" />
-                                    {replies.length} thread{" "}
-                                    {replies.length === 1 ? "reply" : "replies"}
-                                  </button>
-                                )}
-                                {renderCardTags(msg, "chat")}
-                              </div>
-                            )}
+                            {/* Inline tags + thread badge (add button moved next to Reply in header) */}
+                            {!msg.threadId &&
+                              (replies.length > 0 ||
+                                getEffectiveTags(msg).length > 0 ||
+                                taggingCardId === `chat:${msg.entityId}`) && (
+                                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                                  {replies.length > 0 && (
+                                    <button
+                                      type="button"
+                                      data-testid={`btn-open-thread-${msg.entityId}`}
+                                      onClick={() =>
+                                        setOpenThreadId(msg.entityId)
+                                      }
+                                      className="inline-flex items-center gap-1.5 border border-zinc-800 bg-[#09090b] px-2 py-0.5 font-mono text-[10px] text-emerald-400 hover:border-zinc-600"
+                                    >
+                                      <MessageSquare className="h-3 w-3" />
+                                      {replies.length} thread{" "}
+                                      {replies.length === 1
+                                        ? "reply"
+                                        : "replies"}
+                                    </button>
+                                  )}
+                                  {renderCardTags(msg, "chat", false)}
+                                </div>
+                              )}
                           </article>
                         );
                       })

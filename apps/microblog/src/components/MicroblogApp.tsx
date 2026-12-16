@@ -25,6 +25,7 @@ import {
   Repeat2,
   Search,
   Send,
+  Settings,
   ShieldAlert,
   Terminal,
   Trash2,
@@ -53,6 +54,7 @@ import {
   type TaiiNetStats,
   verifyInviteToken,
 } from "taiinet";
+import { AppSettingsModal } from "@/components/AppSettingsModal";
 import { ArchitecturePanel } from "@/components/ArchitecturePanel";
 import { AvatarBadge, PostAttachmentItem } from "@/components/BlobMedia";
 import { BrowseServersPanel } from "@/components/BrowseServersPanel";
@@ -63,6 +65,13 @@ import { ServerWorkspace } from "@/components/ServerWorkspace";
 import { SkillsPanel } from "@/components/SkillsPanel";
 import { SocialImportModal } from "@/components/SocialImportModal";
 import { compressAvatarFile, extractPastedFiles } from "@/lib/media";
+import {
+  type AppPreferences,
+  applyAppPreferences,
+  DEFAULT_APP_PREFERENCES,
+  loadAppPreferences,
+  saveAppPreferences,
+} from "@/lib/preferences";
 import {
   type EnvelopePayload,
   extractHashtags,
@@ -194,6 +203,13 @@ export function MicroblogApp() {
 
   const [showKeyModal, setShowKeyModal] = useState(false);
   const [showSocialImport, setShowSocialImport] = useState(false);
+  const [showAppSettings, setShowAppSettings] = useState(false);
+  const [appPrefs, setAppPrefs] = useState<AppPreferences>(
+    DEFAULT_APP_PREFERENCES,
+  );
+  const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const viewKindRef = useRef<FeedView["kind"]>("global");
+  viewKindRef.current = view.kind;
   const [searchQuery, setSearchQuery] = useState("");
   const [importKeyText, setImportKeyText] = useState("");
   const [keyStatus, setKeyStatus] = useState<string | null>(null);
@@ -206,6 +222,31 @@ export function MicroblogApp() {
   const [maxBlobMbBudget, setMaxBlobMbBudget] = useState<number>(50);
 
   const [browserOffline, setBrowserOffline] = useState(false);
+
+  // Load & apply Theme / Font Size / Notification preferences
+  useEffect(() => {
+    const loaded = loadAppPreferences();
+    setAppPrefs(loaded);
+    applyAppPreferences(loaded);
+  }, []);
+
+  const handleUpdateAppPrefs = (next: AppPreferences) => {
+    setAppPrefs(next);
+    saveAppPreferences(next);
+    applyAppPreferences(next);
+  };
+
+  const markAllNotificationsRead = () => {
+    setUnreadNotifications(0);
+    updateVault((prev) => ({ ...prev, lastReadMessagesTs: Date.now() }));
+  };
+
+  // Clear unread badge automatically whenever the user opens DMs & Groups
+  useEffect(() => {
+    if (view.kind === "messages" && unreadNotifications > 0) {
+      markAllNotificationsRead();
+    }
+  }, [view.kind, unreadNotifications]);
 
   // Initialize TaiiNet client (auto-connects to `/api/taiinet` on Vercel or `?relay=`)
   useEffect(() => {
@@ -452,6 +493,13 @@ export function MicroblogApp() {
               doc.box,
             );
             const notice = opened.payload;
+            const isUnread =
+              viewKindRef.current !== "messages" &&
+              doc.createdAt > (vault.lastReadMessagesTs ?? 0) &&
+              opened.senderPubkey !== pubkey;
+            if (isUnread) {
+              setUnreadNotifications((c) => c + 1);
+            }
             if (notice.kind === "dm_ping") {
               updateVault((prev) =>
                 prev.dmPeers.includes(opened.senderPubkey)
@@ -510,6 +558,23 @@ export function MicroblogApp() {
       });
 
     return unsub;
+  }, [client, pubkey]);
+
+  // Listen for live zero-storage DM/Group notification pings
+  useEffect(() => {
+    if (!client || !pubkey) return;
+    const topic = `eph:notify:${pubkey}`;
+    client.getMesh().subscribe([topic]);
+    const unsub = client.onEphemeral(topic, (msg) => {
+      if (msg.pubkey === pubkey) return;
+      if (viewKindRef.current !== "messages") {
+        setUnreadNotifications((c) => c + 1);
+      }
+    });
+    return () => {
+      unsub();
+      client.getMesh().unsubscribe([topic]);
+    };
   }, [client, pubkey]);
 
   // Keep browser-pinned servers subscribed on the mesh for continuous persistence & P2P redistribution
@@ -1289,7 +1354,10 @@ export function MicroblogApp() {
               <button
                 type="button"
                 data-testid="nav-messages"
-                onClick={() => setView({ kind: "messages" })}
+                onClick={() => {
+                  markAllNotificationsRead();
+                  setView({ kind: "messages" });
+                }}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 font-mono text-xs transition whitespace-nowrap ${
                   view.kind === "messages"
                     ? "bg-zinc-900 text-zinc-100 border border-zinc-700"
@@ -1298,6 +1366,11 @@ export function MicroblogApp() {
               >
                 <MessageSquare className="h-3.5 w-3.5" />
                 DMs &amp; Groups
+                {appPrefs.notificationsEnabled && unreadNotifications > 0 && (
+                  <span className="bg-emerald-500/20 text-emerald-300 px-1 text-[10px]">
+                    {unreadNotifications}
+                  </span>
+                )}
               </button>
               <button
                 type="button"
@@ -1372,8 +1445,8 @@ export function MicroblogApp() {
             </nav>
           </div>
 
-          {/* Right Live Status + Import Action */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          {/* Right Live Status + App Settings */}
+          <div className="flex items-center gap-2 shrink-0">
             <div className="hidden xl:flex items-center gap-2 border border-zinc-800 bg-[#0e0e11] px-2.5 py-1 font-mono text-[11px] text-zinc-400 tabular-nums">
               <span
                 className={`h-1.5 w-1.5 rounded-full ${
@@ -1388,13 +1461,13 @@ export function MicroblogApp() {
             </div>
             <button
               type="button"
-              data-testid="btn-import-social"
-              disabled={!client}
-              onClick={() => setShowSocialImport(true)}
-              className="inline-flex items-center gap-1.5 border border-zinc-700 bg-zinc-900 px-3 py-1.5 font-mono text-xs text-zinc-200 hover:border-zinc-500 hover:bg-zinc-800 transition disabled:opacity-40"
+              data-testid="btn-app-settings"
+              onClick={() => setShowAppSettings(true)}
+              className="inline-flex items-center gap-1.5 border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-200 hover:border-zinc-500 hover:bg-zinc-800 transition"
+              title="Appearance, Theme, Font Size & Settings"
             >
-              <CloudDownload className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Import Posts</span>
+              <Settings className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Settings</span>
             </button>
           </div>
         </div>
@@ -1424,7 +1497,10 @@ export function MicroblogApp() {
           <button
             type="button"
             data-testid="rail-messages"
-            onClick={() => setView({ kind: "messages" })}
+            onClick={() => {
+              markAllNotificationsRead();
+              setView({ kind: "messages" });
+            }}
             title="Encrypted 1:1 DMs & Group Chats"
             className={`h-10 w-10 flex items-center justify-center border transition relative ${
               view.kind === "messages"
@@ -1433,9 +1509,13 @@ export function MicroblogApp() {
             }`}
           >
             <MessageSquare className="h-4 w-4" />
-            {(vault.dmPeers.length > 0 ||
-              Object.keys(vault.groupChats).length > 0) && (
-              <span className="absolute -top-1 -right-1 h-2 w-2 rounded-full bg-emerald-400" />
+            {appPrefs.notificationsEnabled && unreadNotifications > 0 && (
+              <span
+                data-testid="rail-messages-unread-badge"
+                className="absolute -top-1 -right-1 h-4 min-w-[16px] px-1 bg-emerald-400 text-zinc-950 font-mono text-[9px] font-bold flex items-center justify-center"
+              >
+                {unreadNotifications > 9 ? "9+" : unreadNotifications}
+              </span>
             )}
           </button>
 
@@ -1549,17 +1629,16 @@ export function MicroblogApp() {
           initialTarget={view.initialTarget}
         />
       ) : view.kind === "stages" && client ? (
-        <div className="w-full px-5 py-5">
-          <GlobalStagesPanel
-            client={client}
-            pubkey={pubkey}
-            displayName={myDisplayName}
-            stages={stages}
-            follows={follows}
-            profileMap={profileMap}
-            handleOwnerMap={handleOwnerMap}
-          />
-        </div>
+        <GlobalStagesPanel
+          client={client}
+          pubkey={pubkey}
+          displayName={myDisplayName}
+          stages={stages}
+          follows={follows}
+          profileMap={profileMap}
+          handleOwnerMap={handleOwnerMap}
+          defaultRebroadcastSlots={appPrefs.defaultRebroadcastSlots}
+        />
       ) : view.kind === "browse" ? (
         <div className="w-full px-5 py-5">
           <BrowseServersPanel
@@ -2184,19 +2263,33 @@ export function MicroblogApp() {
                       )}
                     </div>
 
-                    {view.kind !== "global" ? (
-                      <button
-                        type="button"
-                        onClick={() => setView({ kind: "global" })}
-                        className="font-mono text-[11px] text-zinc-400 hover:text-zinc-100 transition"
-                      >
-                        ← Global
-                      </button>
-                    ) : (
-                      <span className="font-mono text-[10px] text-zinc-500">
-                        IDX:POSTS:*
-                      </span>
-                    )}
+                    <div className="flex items-center gap-2">
+                      {view.kind === "global" && (
+                        <button
+                          type="button"
+                          data-testid="btn-import-social"
+                          disabled={!client}
+                          onClick={() => setShowSocialImport(true)}
+                          className="inline-flex items-center gap-1.5 border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-mono text-[11px] text-zinc-200 hover:border-zinc-500 hover:bg-zinc-800 transition disabled:opacity-40"
+                        >
+                          <CloudDownload className="h-3 w-3 text-emerald-400" />
+                          Import Posts
+                        </button>
+                      )}
+                      {view.kind !== "global" ? (
+                        <button
+                          type="button"
+                          onClick={() => setView({ kind: "global" })}
+                          className="font-mono text-[11px] text-zinc-400 hover:text-zinc-100 transition"
+                        >
+                          ← Global
+                        </button>
+                      ) : (
+                        <span className="hidden sm:inline font-mono text-[10px] text-zinc-500">
+                          IDX:POSTS:*
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   {/* Offline Banner */}
@@ -2721,6 +2814,16 @@ export function MicroblogApp() {
         <SocialImportModal
           client={client}
           onClose={() => setShowSocialImport(false)}
+        />
+      )}
+
+      {showAppSettings && (
+        <AppSettingsModal
+          prefs={appPrefs}
+          unreadCount={unreadNotifications}
+          onChangePrefs={handleUpdateAppPrefs}
+          onMarkAllRead={markAllNotificationsRead}
+          onClose={() => setShowAppSettings(false)}
         />
       )}
     </div>

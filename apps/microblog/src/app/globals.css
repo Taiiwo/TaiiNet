@@ -4,6 +4,19 @@
 
 :root {
   color-scheme: dark;
+  font-size: 16px;
+}
+
+:root[data-font-size="compact"] {
+  font-size: 14px;
+}
+
+:root[data-font-size="default"] {
+  font-size: 16px;
+}
+
+:root[data-font-size="comfortable"] {
+  font-size: 18px;
 }
 
 body {
@@ -24,4 +37,84 @@ body {
 
 .font-sans {
   font-family: var(--font-sans), ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+
+/* Crisp High-Contrast Light Mode */
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="light"] body {
+  background-color: #f4f4f5;
+  color: #18181b;
+}
+
+:root[data-theme="light"] .bg-\[\#09090b\],
+:root[data-theme="light"] .bg-\[\#09090b\]\/95,
+:root[data-theme="light"] .bg-\[\#09090b\]\/60 {
+  background-color: #f4f4f5 !important;
+}
+
+:root[data-theme="light"] .bg-\[\#0e0e11\] {
+  background-color: #ffffff !important;
+}
+
+:root[data-theme="light"] .bg-\[\#0b0b0e\] {
+  background-color: #fafafa !important;
+}
+
+:root[data-theme="light"] .bg-\[\#070709\] {
+  background-color: #e4e4e7 !important;
+}
+
+:root[data-theme="light"] .bg-zinc-900,
+:root[data-theme="light"] .bg-zinc-900\/95,
+:root[data-theme="light"] .bg-zinc-950 {
+  background-color: #f4f4f5 !important;
+}
+
+:root[data-theme="light"] .bg-zinc-100 {
+  background-color: #18181b !important;
+}
+
+:root[data-theme="light"] .text-zinc-950 {
+  color: #fafafa !important;
+}
+
+:root[data-theme="light"] .text-zinc-100,
+:root[data-theme="light"] .text-zinc-200 {
+  color: #18181b !important;
+}
+
+:root[data-theme="light"] .text-zinc-300 {
+  color: #27272a !important;
+}
+
+:root[data-theme="light"] .text-zinc-400,
+:root[data-theme="light"] .text-zinc-500 {
+  color: #52525b !important;
+}
+
+:root[data-theme="light"] .text-emerald-300,
+:root[data-theme="light"] .text-emerald-400 {
+  color: #047857 !important;
+}
+
+:root[data-theme="light"] .border-zinc-800,
+:root[data-theme="light"] .border-zinc-800\/80,
+:root[data-theme="light"] .border-zinc-700,
+:root[data-theme="light"] .divide-zinc-800 > :not([hidden]) ~ :not([hidden]),
+:root[data-theme="light"] .divide-zinc-800\/80 > :not([hidden]) ~ :not([hidden]),
+:root[data-theme="light"] .divide-zinc-800\/70 > :not([hidden]) ~ :not([hidden]) {
+  border-color: #d4d4d8 !important;
+}
+
+:root[data-theme="light"] .bg-zinc-800 {
+  background-color: #d4d4d8 !important;
+}
+
+/* Keep stage video player surfaces dark even in light mode */
+:root[data-theme="light"] [data-keep-dark="true"],
+:root[data-theme="light"] [data-keep-dark="true"] * {
+  color-scheme: dark;
 }

@@ -364,8 +364,12 @@ test("P2-E3: 1:1 E2EE DMs by @handle & Encrypted Group Chat with post-kick epoch
       .fill("Whispering over X25519 + XChaCha20!");
     await tabA.getByTestId("btn-send-dm-message").click();
 
-    // Bob opens DMs -> inbox automatically surfaced Alice's DM & decrypts text + image!
+    // Bob sees unread notification badge on left rail, then opens DMs -> badge clears cleanly!
+    await expect(tabB.getByTestId("rail-messages-unread-badge")).toBeVisible({
+      timeout: 10_000,
+    });
     await tabB.getByTestId("nav-messages").click();
+    await expect(tabB.getByTestId("rail-messages-unread-badge")).toHaveCount(0);
     await expect(tabB.getByTestId("dm-item-alice_dm")).toBeVisible({
       timeout: 10_000,
     });
@@ -434,7 +438,7 @@ test("P2-E3: 1:1 E2EE DMs by @handle & Encrypted Group Chat with post-kick epoch
   }
 });
 
-test("P2-E4: Global Stage — Go Live over WebRTC + Audience joins Daisy-Chained Rebroadcast Tree", async ({
+test("P2-E4: Standalone Twitch-style Stage — auto-joins as Audience on Tune In, hides Start Stage form, live Stage Chat, Pause/Settings/Fullscreen, & Daisy-Chain Tree", async ({
   browser,
 }) => {
   const port = await getFreePort();
@@ -451,16 +455,29 @@ test("P2-E4: Global Stage — Go Live over WebRTC + Audience joins Daisy-Chained
     await expect(tab1.getByTestId("hud-ws-relays")).toHaveText("1");
     await expect(tab2.getByTestId("hud-ws-relays")).toHaveText("1");
 
-    // Alice starts a Public Global Stage
+    // Verify App Settings modal (Light/Dark theme & Font Size) + Import Posts is NOT in top header
+    await expect(tab1.locator("header").getByTestId("btn-import-social")).toHaveCount(0);
+    await expect(tab1.getByTestId("btn-import-social")).toBeVisible();
+    await tab1.getByTestId("btn-app-settings").click();
+    await expect(tab1.getByTestId("app-settings-modal")).toBeVisible();
+    await tab1.getByTestId("btn-theme-light").click();
+    await expect(tab1.locator("html")).toHaveAttribute("data-theme", "light");
+    await tab1.getByTestId("btn-font-comfortable").click();
+    await expect(tab1.locator("html")).toHaveAttribute("data-font-size", "comfortable");
+    await tab1.getByTestId("btn-theme-dark").click();
+    await tab1.getByTestId("btn-close-app-settings").click();
+
+    // Alice starts a Public Global Stage -> immediately enters standalone view as Speaker!
     await tab1.getByTestId("nav-stages").click();
     await tab1
       .getByTestId("input-global-stage-title")
       .fill("Decentralized Townhall");
     await tab1.getByTestId("btn-start-global-stage").click();
     await expect(tab1.getByTestId("stage-room-panel")).toBeVisible();
-    await tab1.getByTestId("btn-join-speaker").click();
+    // Start Stage dialogue is GONE in standalone mode!
+    await expect(tab1.getByTestId("input-global-stage-title")).toHaveCount(0);
 
-    // Bob discovers the live Global Stage and tunes in as Audience
+    // Bob discovers the live Global Stage and clicks Tune In -> auto-joins directly as Audience!
     await tab2.getByTestId("nav-stages").click();
     await expect(tab2.getByTestId("global-stages-list")).toContainText(
       "Decentralized Townhall",
@@ -471,7 +488,8 @@ test("P2-E4: Global Stage — Go Live over WebRTC + Audience joins Daisy-Chained
       .filter({ hasText: "Decentralized Townhall" })
       .getByRole("button", { name: "Tune In" })
       .click();
-    await tab2.getByTestId("btn-join-audience").click();
+    await expect(tab2.getByTestId("stage-room-panel")).toBeVisible();
+    await expect(tab2.getByTestId("input-global-stage-title")).toHaveCount(0);
 
     // Live Daisy-Chain Rebroadcast Tree shows Tier 0 Speaker -> Tier 1 Audience!
     await expect(tab1.getByTestId("stage-topology-panel")).toContainText("T0", {
@@ -484,6 +502,21 @@ test("P2-E4: Global Stage — Go Live over WebRTC + Audience joins Daisy-Chained
       "Your Tier: 1",
       { timeout: 10_000 },
     );
+
+    // Live Stage Chat works between Audience (Bob) and Speaker (Alice)!
+    await tab2.getByTestId("input-stage-chat").fill("Hello from the Twitch-style audience!");
+    await tab2.getByTestId("btn-send-stage-chat").click();
+    await expect(tab1.getByTestId("stage-chat-list")).toContainText(
+      "Hello from the Twitch-style audience!",
+      { timeout: 10_000 },
+    );
+
+    // Pause stream, volume slider, settings popover, and fullscreen button all present & responsive
+    await tab2.getByTestId("btn-stage-pause").click();
+    await expect(tab2.getByTestId("btn-stage-pause")).toContainText("Resume");
+    await tab2.getByTestId("btn-stage-settings").click();
+    await expect(tab2.getByTestId("stage-settings-popover")).toBeVisible();
+    await expect(tab2.getByTestId("btn-stage-fullscreen")).toBeVisible();
   } finally {
     await ctx1.close();
     await ctx2.close();

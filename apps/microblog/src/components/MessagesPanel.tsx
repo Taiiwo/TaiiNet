@@ -545,9 +545,25 @@ export function MessagesPanel({
     });
     dmScroll.scrollToBottom("smooth");
 
-    // If 1:1 DM, ensure recipient has this DM open via inbox ping on first messages
+    // If 1:1 DM, ensure recipient has this DM open via inbox ping on first message
     if (active?.kind === "dm" && messages.length === 0) {
       await sendInboxBox(active.peerPubkey, { kind: "dm_ping" });
+    }
+    // Lightweight zero-storage live notification ping for DM / Group recipients
+    if (active?.kind === "dm") {
+      client.publishEphemeral(`eph:notify:${active.peerPubkey}`, {
+        kind: "dm",
+        from: pubkey,
+      });
+    } else if (active?.kind === "group" && activeMeta.group) {
+      for (const mPk of activeMeta.group.members) {
+        if (mPk === pubkey) continue;
+        client.publishEphemeral(`eph:notify:${mPk}`, {
+          kind: "group",
+          groupId: activeMeta.group.groupId,
+          from: pubkey,
+        });
+      }
     }
   };
 

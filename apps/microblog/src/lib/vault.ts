@@ -34,6 +34,8 @@ export interface UserVaultState {
   channelThreadVisibility: Record<string, ThreadVisibilityMode>;
   /** Per-thread (`${spaceId}:${threadId}`) explicit membership toggle */
   threadMembership: Record<string, boolean>;
+  /** Timestamp of when the user last read DMs/Groups notifications */
+  lastReadMessagesTs?: number;
 }
 
 export const DEFAULT_VAULT: UserVaultState = {
@@ -74,6 +76,8 @@ export function parseVault(raw: string | null): UserVaultState {
         p.threadMembership && typeof p.threadMembership === "object"
           ? p.threadMembership
           : {},
+      lastReadMessagesTs:
+        typeof p.lastReadMessagesTs === "number" ? p.lastReadMessagesTs : 0,
     };
   } catch {
     return { ...DEFAULT_VAULT };
