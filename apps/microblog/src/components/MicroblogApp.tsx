@@ -5,6 +5,7 @@ import {
   Activity,
   Camera,
   Check,
+  CloudDownload,
   Copy,
   Globe,
   HardDrive,
@@ -16,10 +17,10 @@ import {
   Paperclip,
   Radio,
   Repeat2,
+  Search,
   Send,
   ShieldAlert,
   Trash2,
-  Upload,
   User,
   UserCheck,
   UserPlus,
@@ -39,7 +40,7 @@ import {
 } from "taiinet";
 import { AvatarBadge, PostAttachmentItem } from "@/components/BlobMedia";
 import { HostingPanel } from "@/components/HostingPanel";
-import { TweetImportModal } from "@/components/TweetImportModal";
+import { SocialImportModal } from "@/components/SocialImportModal";
 import { compressAvatarFile } from "@/lib/media";
 import {
   extractHashtags,
@@ -127,7 +128,8 @@ export function MicroblogApp() {
   const [profileError, setProfileError] = useState<string | null>(null);
 
   const [showKeyModal, setShowKeyModal] = useState(false);
-  const [showTweetImport, setShowTweetImport] = useState(false);
+  const [showSocialImport, setShowSocialImport] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
   const [importKeyText, setImportKeyText] = useState("");
   const [keyStatus, setKeyStatus] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
@@ -713,10 +715,87 @@ export function MicroblogApp() {
     });
   };
 
+  // Automatically subscribe to network index topics when user searches `#tag` or `@handle`
+  useEffect(() => {
+    if (!client) return;
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return;
+    const extraTopics: string[] = [];
+    if (q.startsWith("#") && q.length > 1) {
+      extraTopics.push(`idx:posts:tags:${q.slice(1)}`);
+    } else if (q.startsWith("@") && q.length > 1) {
+      const targetPubkey = handleOwnerMap.get(q.slice(1));
+      if (targetPubkey) {
+        extraTopics.push(`idx:posts:author:${targetPubkey}`);
+      }
+    }
+    if (extraTopics.length === 0) return;
+    client.getMesh().subscribe(extraTopics);
+    return () => {
+      client.getMesh().unsubscribe(extraTopics);
+    };
+  }, [client, searchQuery, handleOwnerMap]);
+
+  const normalizedSearch = searchQuery.trim().toLowerCase();
+
+  const matchingProfiles = useMemo(() => {
+    if (!normalizedSearch) return [];
+    const term = normalizedSearch.replace(/^@/, "");
+    return profiles
+      .filter((p) => {
+        const claimed = verifiedHandleByPubkey.get(p.pubkey) ?? p.handle ?? "";
+        return (
+          p.displayName.toLowerCase().includes(term) ||
+          claimed.toLowerCase().includes(term) ||
+          (p.bio ?? "").toLowerCase().includes(term)
+        );
+      })
+      .slice(0, 6);
+  }, [normalizedSearch, profiles, verifiedHandleByPubkey]);
+
   const topLevelPosts = useMemo(() => {
+    if (normalizedSearch) {
+      const tagTerm = normalizedSearch.startsWith("#")
+        ? normalizedSearch.slice(1)
+        : null;
+      const userTerm = normalizedSearch.startsWith("@")
+        ? normalizedSearch.slice(1)
+        : null;
+
+      return allPostsForCounts.filter((p) => {
+        const prof = profileMap.get(p.author);
+        const handle = (
+          verifiedHandleByPubkey.get(p.author) ??
+          prof?.handle ??
+          ""
+        ).toLowerCase();
+        const displayName = (prof?.displayName ?? "").toLowerCase();
+
+        if (tagTerm) {
+          return (p.tags ?? []).some((t) => t.toLowerCase().includes(tagTerm));
+        }
+        if (userTerm) {
+          return handle.includes(userTerm) || displayName.includes(userTerm);
+        }
+        return (
+          p.text.toLowerCase().includes(normalizedSearch) ||
+          (p.tags ?? []).some((t) => t.toLowerCase().includes(normalizedSearch)) ||
+          handle.includes(normalizedSearch) ||
+          displayName.includes(normalizedSearch)
+        );
+      });
+    }
+
     if (view.kind === "tag" || view.kind === "user") return posts;
     return posts.filter((p) => !p.replyTo);
-  }, [posts, view.kind]);
+  }, [
+    posts,
+    allPostsForCounts,
+    view.kind,
+    normalizedSearch,
+    profileMap,
+    verifiedHandleByPubkey,
+  ]);
 
   const renderPostText = (text: string) => {
     const parts = text.split(/(#[a-zA-Z0-9_-]{1,40})/g);
@@ -859,13 +938,13 @@ export function MicroblogApp() {
               </button>
               <button
                 type="button"
-                data-testid="btn-import-tweets"
+                data-testid="btn-import-social"
                 disabled={!client}
-                onClick={() => setShowTweetImport(true)}
+                onClick={() => setShowSocialImport(true)}
                 className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm font-medium text-cyan-300 bg-slate-800/60 border border-slate-700/80 hover:bg-slate-800 hover:border-cyan-500/40 transition disabled:opacity-40"
               >
-                <Upload className="h-4 w-4" />
-                Import My Tweets
+                <CloudDownload className="h-4 w-4" />
+                Import Posts
               </button>
             </nav>
           </div>
@@ -1100,6 +1179,73 @@ export function MicroblogApp() {
             />
           ) : (
             <>
+              {/* Live Search Bar */}
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-500" />
+                <input
+                  data-testid="search-input"
+                  type="text"
+                  placeholder="Search posts, #hashtags, or @users..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="w-full rounded-2xl border border-slate-800 bg-slate-900/80 pl-10 pr-9 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    data-testid="btn-clear-search"
+                    onClick={() => setSearchQuery("")}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 rounded-full p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                    title="Clear search"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+
+              {/* Matching Accounts when searching */}
+              {normalizedSearch && matchingProfiles.length > 0 && (
+                <div
+                  data-testid="search-matching-users"
+                  className="rounded-2xl border border-slate-800 bg-slate-900/70 p-3.5 space-y-2"
+                >
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    Matching Accounts
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {matchingProfiles.map((prof) => {
+                      const claimed =
+                        verifiedHandleByPubkey.get(prof.pubkey) ??
+                        prof.pubkey.slice(0, 8);
+                      return (
+                        <button
+                          key={prof.pubkey}
+                          type="button"
+                          onClick={() => {
+                            setSearchQuery("");
+                            setView({ kind: "user", pubkey: prof.pubkey });
+                          }}
+                          className="inline-flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-1.5 text-xs hover:border-cyan-500/40"
+                        >
+                          <AvatarBadge
+                            client={client}
+                            manifest={prof.avatar}
+                            name={prof.displayName}
+                            size="sm"
+                          />
+                          <span className="font-medium text-slate-100">
+                            {prof.displayName}
+                          </span>
+                          <span className="text-cyan-400 font-mono">
+                            @{claimed}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* Active View Header */}
               <div className="flex items-center justify-between rounded-2xl border border-slate-800 bg-slate-900/70 px-4 py-3">
                 <div className="flex items-center gap-2">
@@ -1634,10 +1780,10 @@ export function MicroblogApp() {
         </aside>
       </div>
 
-      {showTweetImport && client && (
-        <TweetImportModal
+      {showSocialImport && client && (
+        <SocialImportModal
           client={client}
-          onClose={() => setShowTweetImport(false)}
+          onClose={() => setShowSocialImport(false)}
         />
       )}
     </div>

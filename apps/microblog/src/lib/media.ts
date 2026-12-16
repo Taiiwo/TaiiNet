@@ -64,3 +64,7 @@ export async function compressAvatarFile(
 export function isImageMime(mimeType: string): boolean {
   return mimeType.startsWith("image/");
 }
+
+export function isVideoMime(mimeType: string): boolean {
+  return mimeType.startsWith("video/");
+}

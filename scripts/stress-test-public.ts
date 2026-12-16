@@ -172,37 +172,46 @@ async function main() {
   const uploadedManifests: BlobManifest[] = [];
   const now = Date.now();
 
-  // 1. Publish 3 showcase artworks as native SHA-256 content-addressed blobs
-  const showcaseArt = [
+  // 1. Publish 3 showcase artworks + 1 real MP4 video clip as native SHA-256 content-addressed blobs
+  const showcaseMedia = [
     {
       file: "mesh-constellation.jpg",
+      mimeType: "image/jpeg",
       caption:
         "Twilight over the peer-to-peer mesh — every browser tab is a live database node, no central DB required. #taiinet #p2p #art",
       offsetMs: 42 * 60_000,
     },
     {
       file: "solarpunk-node.jpg",
+      mimeType: "image/jpeg",
       caption:
         "Solarpunk home-lab vibes: tiny low-power systemd seeders keeping community archives alive 24/7 while free serverless caches handle the rolling window. #solarpunk #selfhosted #taiinet",
       offsetMs: 26 * 60_000,
     },
     {
       file: "synthwave-relay.jpg",
+      mimeType: "image/jpeg",
       caption:
         "Isometric WebRTC relay island — browsers discover each other via lightweight HTTP signaling and stream history directly peer-to-peer via Negentropy! #webrtc #art #mesh",
       offsetMs: 12 * 60_000,
     },
+    {
+      file: "taiinet-mesh-demo.mp4",
+      mimeType: "video/mp4",
+      caption:
+        "Testing native chunked video over TaiiNet! Split into 48 KB SHA-256 chunks, verified on arrival, and played inline in the browser. #video #taiinet #p2p",
+      offsetMs: 5 * 60_000,
+    },
   ];
 
-  for (const item of showcaseArt) {
+  for (const item of showcaseMedia) {
     const fp = path.join(ASSETS_DIR, item.file);
     if (!fs.existsSync(fp)) continue;
     const bytes = new Uint8Array(fs.readFileSync(fp));
     const manifest = await gallery.client.putBlob(bytes, {
       name: item.file,
-      mimeType: "image/jpeg",
+      mimeType: item.mimeType,
     });
-    // Wait briefly so every chunk PUT lands cleanly
     await wait(350);
     uploadedManifests.push(manifest);
 
@@ -218,8 +227,32 @@ async function main() {
     await wait(200);
     publishedPostIds.push(doc.entityId);
     console.log(
-      `Published art post: ${item.file} (${(bytes.byteLength / 1024).toFixed(1)} KB, ${manifest.chunkHashes.length} chunks)`,
+      `Published media post: ${item.file} (${(bytes.byteLength / 1024).toFixed(1)} KB, ${manifest.chunkHashes.length} chunks)`,
     );
+  }
+
+  // 1b. Classic iconic internet / tech posts mirrored for onlookers
+  const classicPosts = [
+    {
+      text: 'Classic internet archive — "just setting up my twttr" (Mar 21, 2006) — except now it is Ed25519-signed and stored directly in your browser. #classic #taiinet',
+      offsetMs: 60 * 60_000,
+    },
+    {
+      text: 'Classic dev quote — "There are only two hard things in Computer Science: cache invalidation and naming things." (Phil Karlton) — solved here with Negentropy + first-claim handles! #dev #classic',
+      offsetMs: 55 * 60_000,
+    },
+  ];
+  for (const cp of classicPosts) {
+    const { doc } = await devAlice.client.collection("posts").put(
+      {
+        author: devAlice.pubkey,
+        text: cp.text,
+        tags: extractHashtags(cp.text),
+      },
+      { createdAt: now - cp.offsetMs },
+    );
+    await wait(150);
+    publishedPostIds.push(doc.entityId);
   }
 
   // 2. Mirror live Hacker News stories

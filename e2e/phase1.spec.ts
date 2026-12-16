@@ -672,7 +672,7 @@ test("P1-E8: Pure P2P cold-incognito sync — zero server persistence; reopening
   }
 });
 
-test("P1-E9: Import My Tweets — parses Twitter tweets.js archive + media, syncs to peers, and skips duplicates on re-import", async ({
+test("P1-E9: Live search, inline video attachment playback, and 1-click Bluesky/Mastodon import modal", async ({
   browser,
 }) => {
   const port = await getFreePort();
@@ -683,36 +683,11 @@ test("P1-E9: Import My Tweets — parses Twitter tweets.js archive + media, sync
   const tab1 = await ctx1.newPage();
   const tab2 = await ctx2.newPage();
 
-  const tinyPng = Buffer.from(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-    "base64",
+  // Minimal valid ftyp+moov MP4 header bytes for video/mp4 attachment pipeline verification
+  const miniMp4 = Buffer.from(
+    "00000018667479706d703432000000006d70343269736f6d000000086d646174",
+    "hex",
   );
-
-  const sampleTweetsJs = `window.YTD.tweets.part0 = [
-    {
-      "tweet": {
-        "id_str": "100001",
-        "full_text": "Moving my timeline off Twitter &amp; onto #taiinet!",
-        "created_at": "Wed Dec 10 12:00:00 +0000 2025",
-        "entities": { "hashtags": [{ "text": "taiinet" }] }
-      }
-    },
-    {
-      "tweet": {
-        "id_str": "100002",
-        "full_text": "Check out this archived photo #p2p",
-        "created_at": "Thu Dec 11 15:30:00 +0000 2025",
-        "entities": { "hashtags": [{ "text": "p2p" }] }
-      }
-    },
-    {
-      "tweet": {
-        "id_str": "100003",
-        "full_text": "RT @someone: this retweet should be filtered out by default",
-        "created_at": "Fri Dec 12 09:00:00 +0000 2025"
-      }
-    }
-  ]`;
 
   try {
     const appUrl = `${appServer.url}/?relay=${encodeURIComponent(seeder.wsUrl)}`;
@@ -720,47 +695,54 @@ test("P1-E9: Import My Tweets — parses Twitter tweets.js archive + media, sync
     await expect(tab1.getByTestId("hud-ws-relays")).toHaveText("1");
     await expect(tab2.getByTestId("hud-ws-relays")).toHaveText("1");
 
-    // Open Import My Tweets modal
-    await tab1.getByTestId("btn-import-tweets").click();
-    await expect(tab1.getByTestId("tweet-import-modal")).toBeVisible();
+    // Set Alice's profile
+    await tab1.getByTestId("btn-edit-profile").click();
+    await tab1.getByTestId("input-display-name").fill("Zara Video");
+    await tab1.getByTestId("input-handle").fill("zara_vid");
+    await tab1.getByTestId("btn-save-profile").click();
 
-    // Load tweets.js + matching archive media file `100002-photo.png`
-    await tab1.getByTestId("input-twitter-archive").setInputFiles({
-      name: "tweets.js",
-      mimeType: "application/javascript",
-      buffer: Buffer.from(sampleTweetsJs),
+    // Publish a text post and a video post
+    await tab1
+      .getByTestId("composer-input")
+      .fill("Exploring decentralized search engines #searchtest");
+    await tab1.getByTestId("composer-submit").click();
+
+    await tab1.getByTestId("input-post-files").setInputFiles({
+      name: "mesh-demo.mp4",
+      mimeType: "video/mp4",
+      buffer: miniMp4,
     });
-    await tab1.getByTestId("input-twitter-media").setInputFiles({
-      name: "100002-photo.png",
-      mimeType: "image/png",
-      buffer: tinyPng,
-    });
+    await tab1.getByTestId("composer-input").fill("Streaming a video clip over TaiiNet #video");
+    await tab1.getByTestId("composer-submit").click();
 
-    // Retweet filtered out -> 2 ready tweets
-    await expect(tab1.getByTestId("import-ready-count")).toHaveText("2");
-    await tab1.getByTestId("btn-confirm-import").click();
-    await expect(tab1.getByTestId("import-progress")).toContainText(
-      "Imported 2 posts · 1 media blobs",
-    );
-
-    // Re-clicking import skips both as duplicates!
-    await tab1.getByTestId("btn-confirm-import").click();
-    await expect(tab1.getByTestId("import-progress")).toContainText(
-      "Imported 0 posts · 2 duplicates skipped",
-    );
-
-    // Close modal and verify both tweets + HTML entity decode + media synced to Tab 2!
-    await tab1.getByRole("button", { name: "Done" }).click();
-    await expect(tab2.getByTestId("feed-list")).toContainText(
-      "Moving my timeline off Twitter & onto #taiinet!",
-      { timeout: 10_000 },
-    );
-    await expect(tab2.getByTestId("feed-list")).toContainText(
-      "Check out this archived photo #p2p",
-    );
-    await expect(tab2.getByTestId("post-image-attachment").first()).toBeVisible({
+    // Tab 2 receives both posts + renders inline <video> player
+    await expect(tab2.getByTestId("post-card")).toHaveCount(2, { timeout: 10_000 });
+    await expect(tab2.getByTestId("post-video-attachment").first()).toBeVisible({
       timeout: 10_000,
     });
+
+    // Live Search on Tab 2: filter by keyword -> narrows to 1 post
+    await tab2.getByTestId("search-input").fill("decentralized search");
+    await expect(tab2.getByTestId("post-card")).toHaveCount(1);
+    await expect(tab2.getByTestId("post-card").first()).toContainText(
+      "Exploring decentralized search engines",
+    );
+
+    // Search by @handle -> shows Matching Accounts & filters posts
+    await tab2.getByTestId("search-input").fill("@zara_vid");
+    await expect(tab2.getByTestId("search-matching-users")).toContainText("Zara Video");
+    await expect(tab2.getByTestId("post-card")).toHaveCount(2);
+
+    // Clear search
+    await tab2.getByTestId("btn-clear-search").click();
+    await expect(tab2.getByTestId("post-card")).toHaveCount(2);
+
+    // Verify 1-click Social Import modal (Bluesky/Mastodon) replaced manual Twitter export
+    await expect(tab1.getByTestId("btn-import-tweets")).toHaveCount(0);
+    await tab1.getByTestId("btn-import-social").click();
+    await expect(tab1.getByTestId("social-import-modal")).toBeVisible();
+    await expect(tab1.getByTestId("tab-import-bluesky")).toBeVisible();
+    await expect(tab1.getByTestId("tab-import-mastodon")).toBeVisible();
   } finally {
     await ctx1.close();
     await ctx2.close();

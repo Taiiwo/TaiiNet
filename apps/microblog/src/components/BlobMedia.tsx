@@ -1,9 +1,9 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { Download, FileText, Loader2, ShieldCheck } from "lucide-react";
+import { Download, FileText, Film, Loader2, ShieldCheck } from "lucide-react";
 import type { BlobManifest, TaiiNetClient } from "taiinet";
-import { isImageMime } from "@/lib/media";
+import { isImageMime, isVideoMime } from "@/lib/media";
 import { formatBytes, type MicroblogSchema } from "@/lib/schema";
 
 const blobUrlCache = new Map<string, string>();
@@ -18,6 +18,21 @@ function useBlobUrl(
   );
   const [loading, setLoading] = useState(Boolean(manifest && !url));
   const [missing, setMissing] = useState(false);
+  const [retryTick, setRetryTick] = useState(0);
+
+  // Auto-retry missing blobs whenever a new WebRTC peer or seeder connects!
+  useEffect(() => {
+    if (!client || !manifest || url) return;
+    let lastPeerSig = "";
+    const unsub = client.onStats((stats) => {
+      const sig = `${stats.webrtcPeers}:${stats.wsRelays}:${stats.httpRelays}:${stats.connectedPeerIds.join(",")}`;
+      if (lastPeerSig && sig !== lastPeerSig && stats.webrtcPeers + stats.wsRelays + stats.httpRelays > 0) {
+        setRetryTick((t) => t + 1);
+      }
+      lastPeerSig = sig;
+    });
+    return unsub;
+  }, [client, manifest?.hash, url]);
 
   useEffect(() => {
     if (!client || !manifest) {
@@ -49,7 +64,12 @@ function useBlobUrl(
           return;
         }
         const blob = new Blob(
-          [bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer],
+          [
+            bytes.buffer.slice(
+              bytes.byteOffset,
+              bytes.byteOffset + bytes.byteLength,
+            ) as ArrayBuffer,
+          ],
           { type: manifest.mimeType || "application/octet-stream" },
         );
         const objUrl = URL.createObjectURL(blob);
@@ -67,7 +87,7 @@ function useBlobUrl(
     return () => {
       cancelled = true;
     };
-  }, [client, manifest?.hash]);
+  }, [client, manifest?.hash, retryTick]);
 
   return { url, loading, missing };
 }
@@ -133,7 +153,7 @@ export function PostAttachmentItem({
     if (missing || !url) {
       return (
         <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs text-slate-500">
-          Image unavailable ({manifest.name} · no connected peer currently holds this chunk)
+          Waiting for a peer holding this image ({manifest.name})…
         </div>
       );
     }
@@ -152,6 +172,48 @@ export function PostAttachmentItem({
           <span className="inline-flex items-center gap-1 text-emerald-400 shrink-0">
             <ShieldCheck className="h-3 w-3" />
             {formatBytes(manifest.size)}
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  if (isVideoMime(manifest.mimeType)) {
+    if (loading) {
+      return (
+        <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-6 flex items-center justify-center gap-2 text-xs text-slate-400">
+          <Loader2 className="h-4 w-4 animate-spin text-cyan-400" />
+          <span>Fetching video chunks ({manifest.chunkHashes.length}) from peers…</span>
+        </div>
+      );
+    }
+    if (missing || !url) {
+      return (
+        <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs text-slate-500">
+          Waiting for a peer holding this video ({manifest.name})…
+        </div>
+      );
+    }
+    return (
+      <div
+        data-testid="post-video-attachment"
+        className="overflow-hidden rounded-xl border border-slate-800 bg-slate-950/80"
+      >
+        <video
+          src={url}
+          controls
+          playsInline
+          preload="metadata"
+          className="max-h-96 w-full bg-black"
+        />
+        <div className="flex items-center justify-between px-3 py-1.5 text-[11px] text-slate-400 border-t border-slate-800/80">
+          <span className="inline-flex items-center gap-1.5 truncate">
+            <Film className="h-3.5 w-3.5 text-cyan-400 shrink-0" />
+            <span className="truncate">{manifest.name}</span>
+          </span>
+          <span className="inline-flex items-center gap-1 text-emerald-400 shrink-0">
+            <ShieldCheck className="h-3 w-3" />
+            {formatBytes(manifest.size)} ({manifest.chunkHashes.length} chunks)
           </span>
         </div>
       </div>
@@ -191,7 +253,7 @@ export function PostAttachmentItem({
           Download
         </a>
       ) : (
-        <span className="text-[11px] text-slate-500 shrink-0">Offline</span>
+        <span className="text-[11px] text-slate-500 shrink-0">Waiting for peer…</span>
       )}
     </div>
   );
