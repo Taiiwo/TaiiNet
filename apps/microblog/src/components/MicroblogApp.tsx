@@ -19,6 +19,7 @@ import {
   Send,
   ShieldAlert,
   Trash2,
+  Upload,
   User,
   UserCheck,
   UserPlus,
@@ -38,6 +39,7 @@ import {
 } from "taiinet";
 import { AvatarBadge, PostAttachmentItem } from "@/components/BlobMedia";
 import { HostingPanel } from "@/components/HostingPanel";
+import { TweetImportModal } from "@/components/TweetImportModal";
 import { compressAvatarFile } from "@/lib/media";
 import {
   extractHashtags,
@@ -125,6 +127,7 @@ export function MicroblogApp() {
   const [profileError, setProfileError] = useState<string | null>(null);
 
   const [showKeyModal, setShowKeyModal] = useState(false);
+  const [showTweetImport, setShowTweetImport] = useState(false);
   const [importKeyText, setImportKeyText] = useState("");
   const [keyStatus, setKeyStatus] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
@@ -853,6 +856,16 @@ export function MicroblogApp() {
               >
                 <HardDrive className="h-4 w-4" />
                 Hosting & Nodes
+              </button>
+              <button
+                type="button"
+                data-testid="btn-import-tweets"
+                disabled={!client}
+                onClick={() => setShowTweetImport(true)}
+                className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm font-medium text-cyan-300 bg-slate-800/60 border border-slate-700/80 hover:bg-slate-800 hover:border-cyan-500/40 transition disabled:opacity-40"
+              >
+                <Upload className="h-4 w-4" />
+                Import My Tweets
               </button>
             </nav>
           </div>
@@ -1620,6 +1633,13 @@ export function MicroblogApp() {
           </div>
         </aside>
       </div>
+
+      {showTweetImport && client && (
+        <TweetImportModal
+          client={client}
+          onClose={() => setShowTweetImport(false)}
+        />
+      )}
     </div>
   );
 }

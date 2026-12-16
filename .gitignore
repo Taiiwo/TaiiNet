@@ -11,5 +11,6 @@ out/
 coverage/
 playwright-report/
 test-results/
+scripts/assets/
 .DS_Store
 Thumbs.db
