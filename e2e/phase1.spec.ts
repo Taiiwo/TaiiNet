@@ -749,3 +749,80 @@ test("P1-E9: Live search, inline video attachment playback, and 1-click Bluesky/
     await seeder.kill();
   }
 });
+
+test("P1-E10: Peer-assisted WebRTC signaling (PEX) — A and C negotiate a direct WebRTC link through B with zero shared signaller, survive closing B, and stream posts + images", async ({
+  browser,
+}) => {
+  const port1 = await getFreePort();
+  const port2 = await getFreePort();
+  // Two completely separate relay-only signalers (ZERO storage!)
+  const sig1 = await startSeederProcess({ port: port1, dbPath: ":memory:", pins: [] });
+  const sig2 = await startSeederProcess({ port: port2, dbPath: ":memory:", pins: [] });
+
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const ctxC = await browser.newContext();
+  const tabA = await ctxA.newPage();
+  const tabB = await ctxB.newPage();
+  const tabC = await ctxC.newPage();
+
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    "base64",
+  );
+
+  try {
+    // Tab A ONLY knows Signaler 1; Tab C ONLY knows Signaler 2; Tab B bridges both initially
+    await tabA.goto(`${appServer.url}/?relay=${encodeURIComponent(sig1.wsUrl)}`);
+    await tabB.goto(
+      `${appServer.url}/?relay=${encodeURIComponent(`${sig1.wsUrl},${sig2.wsUrl}`)}`,
+    );
+    await tabC.goto(`${appServer.url}/?relay=${encodeURIComponent(sig2.wsUrl)}`);
+
+    // Wait for Tab B to bridge A and C -> PEX introduces A & C -> A & C negotiate direct WebRTC THROUGH Tab B!
+    await expect(async () => {
+      const pA = Number(await tabA.getByTestId("hud-webrtc-peers").textContent());
+      const pB = Number(await tabB.getByTestId("hud-webrtc-peers").textContent());
+      const pC = Number(await tabC.getByTestId("hud-webrtc-peers").textContent());
+      expect(pA).toBeGreaterThanOrEqual(2);
+      expect(pB).toBeGreaterThanOrEqual(2);
+      expect(pC).toBeGreaterThanOrEqual(2);
+    }).toPass({ timeout: 15_000 });
+
+    // Kill BOTH signalers AND close the bridge Tab B!
+    await sig1.kill();
+    await sig2.kill();
+    await ctxB.close();
+
+    // Verify A and C are still directly connected via their PEX-negotiated WebRTC link (0 relays!)
+    await expect(tabA.getByTestId("hud-ws-relays")).toHaveText("0");
+    await expect(tabC.getByTestId("hud-ws-relays")).toHaveText("0");
+    await expect(tabA.getByTestId("hud-webrtc-peers")).toHaveText("1");
+    await expect(tabC.getByTestId("hud-webrtc-peers")).toHaveText("1");
+
+    // Tab A posts text + image -> Tab C receives BOTH directly over the self-healed WebRTC link!
+    await tabA.getByTestId("input-post-files").setInputFiles({
+      name: "pex-photo.png",
+      mimeType: "image/png",
+      buffer: tinyPng,
+    });
+    await tabA
+      .getByTestId("composer-input")
+      .fill("Direct A->C after B closed and all signalers died!");
+    await tabA.getByTestId("composer-submit").click();
+
+    await expect(tabC.getByTestId("post-card").first()).toContainText(
+      "Direct A->C after B closed and all signalers died!",
+      { timeout: 10_000 },
+    );
+    await expect(tabC.getByTestId("post-image-attachment").first()).toBeVisible({
+      timeout: 10_000,
+    });
+  } finally {
+    await ctxA.close().catch(() => {});
+    await ctxB.close().catch(() => {});
+    await ctxC.close().catch(() => {});
+    await sig1.kill();
+    await sig2.kill();
+  }
+});

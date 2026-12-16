@@ -357,4 +357,71 @@ describe("packages/mesh integration & simulation tests", () => {
     nodeA.close();
     nodeB.close();
   });
+
+  test("PEX & peer-assisted signaling: Node B forwards Signal frames between A and C with zero signaller", async () => {
+    const idA = generateIdentity();
+    const idB = generateIdentity();
+    const idC = generateIdentity();
+    const sA = new MemoryAdapter();
+    const sB = new MemoryAdapter();
+    const sC = new MemoryAdapter();
+    await Promise.all([sA.init(), sB.init(), sC.init()]);
+
+    const nodeA = new MeshNode({ peerId: "peer-aaa", pubkey: idA.pubkey, storage: sA, disableWebRTC: true });
+    const nodeB = new MeshNode({ peerId: "peer-bbb", pubkey: idB.pubkey, storage: sB, disableWebRTC: true });
+    const nodeC = new MeshNode({ peerId: "peer-ccc", pubkey: idC.pubkey, storage: sC, disableWebRTC: true });
+
+    const topic = "idx:posts:*";
+    nodeA.subscribe([topic]);
+    nodeB.subscribe([topic]);
+    nodeC.subscribe([topic]);
+
+    const [abA, abB] = createInMemoryLinkPair("peer-aaa", "peer-bbb");
+    const [bcB, bcC] = createInMemoryLinkPair("peer-bbb", "peer-ccc");
+
+    // Spy on frames received by C to verify BOTH PEX PeerList AND forwarded Signal arrive via B!
+    const framesAtC: any[] = [];
+    const origOnFrame = bcC.onFrame.bind(bcC);
+    bcC.onFrame = (cb) => {
+      origOnFrame((frame, len) => {
+        framesAtC.push(frame);
+        cb(frame, len);
+      });
+    };
+
+    nodeA.attachLink(abA, false);
+    nodeB.attachLink(abB, false);
+    nodeB.attachLink(bcB, false);
+    nodeC.attachLink(bcC, false);
+
+    await wait(60);
+
+    // 1. Node B introduced A to C via PEX PeerList!
+    const gotPexFromB = framesAtC.some(
+      (f) => f.type === FrameType.PeerList && f.peers.includes("peer-aaa"),
+    );
+    expect(gotPexFromB).toBe(true);
+
+    // 2. Node A sends a Signal addressed to C through Node B -> B forwards it to C!
+    abA.send({
+      type: FrameType.Signal,
+      to: "peer-ccc",
+      from: "peer-aaa",
+      topic,
+      signal: { kind: "offer", sdp: { type: "offer", sdp: "v=0-test" } },
+    });
+
+    await waitFor(() =>
+      framesAtC.some(
+        (f) =>
+          f.type === FrameType.Signal &&
+          f.from === "peer-aaa" &&
+          f.to === "peer-ccc",
+      ),
+    );
+
+    nodeA.close();
+    nodeB.close();
+    nodeC.close();
+  });
 });

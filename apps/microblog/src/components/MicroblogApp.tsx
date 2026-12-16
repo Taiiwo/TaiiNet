@@ -32,6 +32,7 @@ import {
   type BlobManifest,
   createEvent,
   createTaiiNet,
+  DEFAULT_PUBLIC_WEBTORRENT_TRACKERS,
   generateIdentity,
   makeEntityId,
   type MaterializedDoc,
@@ -154,11 +155,18 @@ export function MicroblogApp() {
       ? Number(params.get("iceTimeoutMs"))
       : 8000;
     const disableWebRTC = params.get("disableWebRTC") === "1";
+    const enablePublicTrackers =
+      params.get("publicTrackers") === "1" ||
+      (!relayParam &&
+        !window.location.hostname.startsWith("127.") &&
+        window.location.hostname !== "localhost");
 
     setBrowserOffline(!navigator.onLine);
 
     void (async () => {
-      // Zero-config default: use same-origin `/api/taiinet` Vercel serverless rolling cache
+      // Zero-config default: use same-origin `/api/taiinet` Vercel rolling cache
+      // plus public WebTorrent WSS trackers on live deployments so browsers always
+      // discover each other P2P even with zero Vercel storage or during a DB outage!
       const defaultRelays = relayParam
         ? relayParam
             .split(",")
@@ -170,6 +178,10 @@ export function MicroblogApp() {
         schema: microblogSchema,
         dbName,
         relays: defaultRelays,
+        publicTrackers: enablePublicTrackers
+          ? DEFAULT_PUBLIC_WEBTORRENT_TRACKERS
+          : [],
+        trackerNamespace: `taiinet-v1:${window.location.host}`,
         rollingWindow: {
           maxEvents: 2500,
           maxBlobBytes: 50 * 1024 * 1024,
@@ -1715,6 +1727,17 @@ export function MicroblogApp() {
                   {stats?.eventsDroppedInvalid ?? 0}
                 </span>
               </div>
+              {(stats?.publicTrackers ?? 0) > 0 && (
+                <div className="flex justify-between">
+                  <span>P2P discovery:</span>
+                  <span
+                    data-testid="hud-public-trackers"
+                    className="text-cyan-300"
+                  >
+                    {stats?.publicTrackers} open trackers
+                  </span>
+                </div>
+              )}
               {renderLatencyMs !== null && (
                 <div className="flex justify-between">
                   <span>Local cold load:</span>

@@ -63,6 +63,8 @@ export interface PutOptions {
 export interface TaiiNetOptions<TSchema extends TaiiSchema> {
   schema: TSchema;
   relays?: string[];
+  publicTrackers?: string[];
+  trackerNamespace?: string;
   storage?: StorageAdapter;
   dbName?: string;
   rollingWindow?: RollingWindowPolicy;
@@ -337,6 +339,8 @@ export class TaiiNetClient<TSchema extends TaiiSchema> {
       pubkey: this.identity.pubkey,
       storage: this.storage,
       relays: this.opts.relays,
+      publicTrackers: this.opts.publicTrackers,
+      trackerNamespace: this.opts.trackerNamespace,
       iceServers: this.opts.iceServers,
       iceTimeoutMs: this.opts.iceTimeoutMs,
       disableWebRTC: this.opts.disableWebRTC,

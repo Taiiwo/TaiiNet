@@ -12,6 +12,7 @@ import { HttpRelayLink, type HttpRelayMeta } from "./http-transport.ts";
 import { LruSet, PeerGuard, type PeerGuardConfig } from "./rate-limit.ts";
 import { type PeerLink, WebSocketPeerLink } from "./transport.ts";
 import { type SignalPayload, WebRTCManager } from "./webrtc.ts";
+import { WebTorrentSignaling } from "./webtorrent-signaling.ts";
 
 export interface MeshNodeOptions {
   peerId?: string;
@@ -23,6 +24,10 @@ export interface MeshNodeOptions {
   maxDegree?: number;
   /** Optional relay/seeder URLs (supports ws://, wss://, http://, https://, or relative /api/...) */
   relays?: string[];
+  /** Optional public WebTorrent WSS trackers for zero-server WebRTC peer discovery */
+  publicTrackers?: string[];
+  /** Namespace isolating public tracker swarms (e.g. window.location.host) */
+  trackerNamespace?: string;
   iceServers?: RTCIceServer[];
   iceTimeoutMs?: number;
   disableWebRTC?: boolean;
@@ -52,6 +57,7 @@ export interface MeshStats {
   webrtcPeers: number;
   wsRelays: number;
   httpRelays: number;
+  publicTrackers: number;
   memoryPeers: number;
   natFallback: boolean;
   seedersDisconnected: boolean;
@@ -99,8 +105,11 @@ export class MeshNode {
   private readonly relayLinks = new Map<string, PeerLink>();
   private readonly reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly pendingBlobRequests = new Map<string, PendingBlobRequest[]>();
+  /** Tracks which peer link introduced a remote peer via PEX for peer-assisted signaling */
+  private readonly peerIntroducers = new Map<string, string>();
 
   private readonly webrtc: WebRTCManager;
+  private readonly publicSignaling: WebTorrentSignaling | null = null;
   private seedersDisconnected = false;
   private closed = false;
   private inFlightSyncs = 0;
@@ -147,6 +156,27 @@ export class MeshNode {
         this.emitStatus();
       },
     });
+
+    if (opts.publicTrackers && opts.publicTrackers.length > 0) {
+      this.publicSignaling = new WebTorrentSignaling({
+        localPeerId: this.peerId,
+        namespace: opts.trackerNamespace,
+        trackers: opts.publicTrackers,
+        iceServers: opts.iceServers,
+        disableWebRTC: opts.disableWebRTC,
+        getConnectedWebRTCCount: () => this.countWebRTCPeers(),
+        targetDegree: this.targetDegree,
+        onPeerLink: (link, topic) => {
+          link.subscribedTopics.add(topic);
+          // Remote TaiiNet peerId will arrive in Hello; defer Negentropy until Hello!
+          this.attachLink(link, false);
+        },
+        onTrackerStatusChange: () => {
+          this.emitStatus();
+        },
+      });
+      this.publicSignaling.start();
+    }
 
     if (opts.relays) {
       for (const url of opts.relays) {
@@ -378,6 +408,12 @@ export class MeshNode {
     }
     if (added.length === 0) return;
 
+    if (this.publicSignaling) {
+      for (const t of added) {
+        this.publicSignaling.addTopic(t);
+      }
+    }
+
     for (const link of this.links.values()) {
       if (!link.isOpen()) continue;
       link.send({ type: FrameType.Subscribe, topics: added });
@@ -506,16 +542,28 @@ export class MeshNode {
       signal,
     };
 
+    // 1. Prefer an open peer that explicitly introduced `toPeerId` via PEX (peer-assisted signaling!)
+    const introducerLinkId = this.peerIntroducers.get(toPeerId);
+    if (introducerLinkId) {
+      const introducer = this.links.get(introducerLinkId);
+      if (introducer && introducer.isOpen()) {
+        introducer.send(frame);
+        return;
+      }
+    }
+
+    // 2. Next prefer a connected signaling relay server
     for (const link of this.links.values()) {
       if (link.isOpen() && link.role === "server") {
         link.send(frame);
         return;
       }
     }
+
+    // 3. Fallback: relay through any open direct peer link (mesh peer-assisted signaling)
     for (const link of this.links.values()) {
-      if (link.isOpen()) {
+      if (link.isOpen() && link.remotePeerId !== toPeerId) {
         link.send(frame);
-        return;
       }
     }
   }
@@ -567,10 +615,42 @@ export class MeshNode {
 
     switch (frame.type) {
       case FrameType.Hello: {
+        const hadRemoteId = link.remotePeerId !== null;
         link.remotePeerId = frame.peerId;
         if (frame.windowFloor !== undefined) {
           link.remoteWindowFloor = frame.windowFloor;
         }
+
+        // Deterministic duplicate WebRTC link pruning (keeps smaller link.id on both sides!)
+        if (link.kind === "webrtc") {
+          for (const other of this.links.values()) {
+            if (
+              other !== link &&
+              other.kind === "webrtc" &&
+              other.isOpen() &&
+              other.remotePeerId === frame.peerId
+            ) {
+              if (other.id <= link.id) {
+                link.close();
+                return;
+              } else {
+                other.close();
+              }
+            }
+          }
+          // If this link came from a public tracker (remotePeerId wasn't known at attachLink time),
+          // run deterministic Negentropy initiation now that we know both peerIds!
+          if (!hadRemoteId && this.peerId < frame.peerId) {
+            for (const t of this.subscribedTopics) {
+              void this.initiateNegentropy(link, t);
+            }
+          }
+          // Share PEX for any topics already present on this WebRTC link
+          for (const t of link.subscribedTopics) {
+            this.sharePeerExchange(link, t);
+          }
+        }
+
         this.emitStatus();
         break;
       }
@@ -583,16 +663,16 @@ export class MeshNode {
             newlyAdded.push(t);
           }
         }
-        // On direct P2P links, when the remote peer subscribes to a topic we also
-        // subscribe to, the deterministic initiator immediately reconciles via Negentropy
+        // On direct P2P links:
+        // 1. Exchange known peers (PEX) so peers can negotiate connections through us even with zero signallers!
+        // 2. Deterministic initiator reconciles via Negentropy.
         if (
-          link.kind !== "websocket" &&
-          link.kind !== "http" &&
-          link.remotePeerId &&
-          this.peerId < link.remotePeerId
+          (link.kind === "webrtc" || link.kind === "memory") &&
+          link.remotePeerId
         ) {
           for (const t of newlyAdded) {
-            if (this.subscribedTopics.has(t)) {
+            this.sharePeerExchange(link, t);
+            if (this.peerId < link.remotePeerId && this.subscribedTopics.has(t)) {
               void this.initiateNegentropy(link, t);
             }
           }
@@ -613,17 +693,39 @@ export class MeshNode {
       }
 
       case FrameType.PeerList: {
-        this.handlePeerList(frame.topic, frame.peers);
+        this.handlePeerList(frame.topic, frame.peers, link);
         break;
       }
 
       case FrameType.Signal: {
         if (frame.to === this.peerId && frame.from) {
+          // Remember which link (relay OR direct peer) delivered this signal so answer & ICE route back on it!
+          this.peerIntroducers.set(frame.from, link.id);
           await this.webrtc.handleSignal(
             frame.from,
             frame.topic,
             frame.signal as SignalPayload,
           );
+        } else if (frame.to && frame.to !== this.peerId) {
+          // Peer-assisted signaling: forward SDP/ICE to target peer if we have a direct link to them!
+          const senderId = frame.from ?? link.remotePeerId;
+          if (!senderId) break;
+          for (const target of this.links.values()) {
+            if (
+              target !== link &&
+              target.isOpen() &&
+              target.remotePeerId === frame.to
+            ) {
+              target.send({
+                type: FrameType.Signal,
+                to: frame.to,
+                from: senderId,
+                topic: frame.topic,
+                signal: frame.signal,
+              });
+              break;
+            }
+          }
         }
         break;
       }
@@ -799,7 +901,38 @@ export class MeshNode {
     }
   }
 
-  private handlePeerList(topic: string, peers: readonly string[]): void {
+  /**
+   * Peer Exchange (PEX): introduces mutually subscribed P2P neighbors to each other
+   * so they can establish direct WebRTC links using us as a signaling hop (zero signaller!).
+   */
+  private sharePeerExchange(newLink: PeerLink, topic: string): void {
+    if (!newLink.remotePeerId) return;
+    const otherPeers: string[] = [];
+    for (const other of this.links.values()) {
+      if (other === newLink || !other.isOpen() || !other.remotePeerId) continue;
+      if (other.kind !== "webrtc" && other.kind !== "memory") continue;
+      if (!other.subscribedTopics.has(topic)) continue;
+      otherPeers.push(other.remotePeerId);
+      other.send({
+        type: FrameType.PeerList,
+        topic,
+        peers: [newLink.remotePeerId],
+      });
+    }
+    if (otherPeers.length > 0) {
+      newLink.send({
+        type: FrameType.PeerList,
+        topic,
+        peers: otherPeers.slice(0, 16),
+      });
+    }
+  }
+
+  private handlePeerList(
+    topic: string,
+    peers: readonly string[],
+    fromLink?: PeerLink,
+  ): void {
     if (!this.subscribedTopics.has(topic)) return;
 
     let activeForTopic = 0;
@@ -817,6 +950,9 @@ export class MeshNode {
     for (const remotePeerId of peers) {
       if (remotePeerId === this.peerId) continue;
       if (connectedIds.has(remotePeerId)) continue;
+      if (fromLink) {
+        this.peerIntroducers.set(remotePeerId, fromLink.id);
+      }
       if (activeForTopic >= this.targetDegree) break;
       void this.webrtc.connectToPeer(remotePeerId, topic);
       activeForTopic++;
@@ -844,8 +980,9 @@ export class MeshNode {
     }
 
     const totalOpen = webrtcPeers + wsRelays + httpRelays + memoryPeers;
+    const publicTrackers = this.publicSignaling?.connectedTrackerCount ?? 0;
     let syncStatus: SyncStatus = "offline";
-    if (totalOpen > 0) {
+    if (totalOpen > 0 || publicTrackers > 0) {
       if (this.inFlightSyncs > 0) syncStatus = "syncing";
       else if (this.negentropySyncsCompleted > 0) syncStatus = "synced";
       else syncStatus = "idle";
@@ -856,6 +993,7 @@ export class MeshNode {
       webrtcPeers,
       wsRelays,
       httpRelays,
+      publicTrackers,
       memoryPeers,
       natFallback: this.webrtc.natFallback && webrtcPeers === 0,
       seedersDisconnected: this.seedersDisconnected,
@@ -885,6 +1023,7 @@ export class MeshNode {
     for (const hash of Array.from(this.pendingBlobRequests.keys())) {
       this.resolvePendingBlob(hash, null);
     }
+    this.publicSignaling?.close();
     this.webrtc.closeAll();
     for (const link of Array.from(this.links.values())) {
       link.close();
