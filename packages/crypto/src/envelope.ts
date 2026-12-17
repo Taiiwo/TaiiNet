@@ -133,10 +133,13 @@ export function openSignedEvent(
   const aad = `${envelope.topicId}:${envelope.epoch}`;
   const plaintext = decryptBytes(envelope.nonce, envelope.ciphertext, key, aad);
   const parsed = JSON.parse(textDecoder.decode(plaintext)) as TaiiEvent;
-  if (!verifyEvent(parsed)) {
-    throw new Error("Inner signed TaiiEvent failed Ed25519 verification");
+  const check = verifyEvent(parsed);
+  if (!check.ok) {
+    throw new Error(
+      `Inner signed TaiiEvent failed Ed25519 verification: ${check.reason}`,
+    );
   }
-  return parsed;
+  return check.event;
 }
 
 /**
@@ -273,4 +276,116 @@ export function decryptBlobBytes(
  */
 export function keyFingerprint(key: Uint8Array): string {
   return bytesToHex(sha256(key)).slice(0, 12);
+}
+
+/**
+ * SFrame-style E2EE WebRTC media frame encryption (XChaCha20-Poly1305) so Tier-1
+ * daisy-chain audience relays can forward live audio/video tracks without being
+ * able to inspect or forge media frames.
+ * Wire format: [24-byte nonce][8-byte big-endian counter][ciphertext + 16-byte tag]
+ */
+export function encryptMediaFrame(
+  frameBytes: Uint8Array,
+  roomKey: Uint8Array,
+  senderPubkey: string,
+  frameCounter: number,
+): Uint8Array {
+  if (roomKey.byteLength !== 32) {
+    throw new Error("Media room key must be 32 bytes");
+  }
+  const nonce = randomBytes(24);
+  const aad = utf8ToBytes(`taiinet-sframe-v1:${senderPubkey}:${frameCounter}`);
+  const cipher = xchacha20poly1305(roomKey, nonce, aad);
+  const ct = cipher.encrypt(frameBytes);
+
+  const out = new Uint8Array(24 + 8 + ct.byteLength);
+  out.set(nonce, 0);
+  new DataView(out.buffer).setFloat64(24, frameCounter, false);
+  out.set(ct, 32);
+  return out;
+}
+
+/**
+ * Decrypts and authenticates an SFrame-style E2EE WebRTC media frame.
+ * Throws if the AEAD authentication tag, sender pubkey, or counter does not match.
+ */
+export function decryptMediaFrame(
+  encoded: Uint8Array,
+  roomKey: Uint8Array,
+  senderPubkey: string,
+): { frameBytes: Uint8Array; frameCounter: number } {
+  if (roomKey.byteLength !== 32) {
+    throw new Error("Media room key must be 32 bytes");
+  }
+  if (encoded.byteLength < 24 + 8 + 16) {
+    throw new Error("Truncated SFrame media payload");
+  }
+  const nonce = encoded.subarray(0, 24);
+  const frameCounter = new DataView(
+    encoded.buffer,
+    encoded.byteOffset + 24,
+    8,
+  ).getFloat64(0, false);
+  const ct = encoded.subarray(32);
+  const aad = utf8ToBytes(`taiinet-sframe-v1:${senderPubkey}:${frameCounter}`);
+  const cipher = xchacha20poly1305(roomKey, nonce, aad);
+  const frameBytes = cipher.decrypt(ct);
+  return { frameBytes, frameCounter };
+}
+
+/**
+ * Encrypts a JSON vault/identity backup using a user passphrase (HKDF/iterated SHA-256 KDF
+ * + XChaCha20-Poly1305) so keys don't have to sit in plaintext on disk/export.
+ */
+export function encryptVaultWithPassphrase(
+  plaintextJson: string,
+  passphrase: string,
+): string {
+  const salt = randomBytes(16);
+  const key = derivePassphraseKey(passphrase, salt);
+  const { nonce, ciphertext } = encryptBytes(
+    utf8ToBytes(plaintextJson),
+    key,
+    "taiinet-vault-v1",
+  );
+  return JSON.stringify({
+    v: 1,
+    kdf: "sha256-iter",
+    salt: base64UrlEncode(salt),
+    nonce,
+    ciphertext,
+  });
+}
+
+export function decryptVaultWithPassphrase(
+  wrappedJson: string,
+  passphrase: string,
+): string {
+  const parsed = JSON.parse(wrappedJson) as {
+    v: number;
+    salt: string;
+    nonce: string;
+    ciphertext: string;
+  };
+  if (parsed.v !== 1 || !parsed.salt || !parsed.nonce || !parsed.ciphertext) {
+    throw new Error("Invalid encrypted vault format");
+  }
+  const salt = base64UrlDecode(parsed.salt);
+  const key = derivePassphraseKey(passphrase, salt);
+  const plain = decryptBytes(parsed.nonce, parsed.ciphertext, key, "taiinet-vault-v1");
+  return textDecoder.decode(plain);
+}
+
+function derivePassphraseKey(passphrase: string, salt: Uint8Array): Uint8Array {
+  let state: Uint8Array = hkdf(
+    sha256,
+    utf8ToBytes(passphrase),
+    salt,
+    utf8ToBytes("taiinet-vault-kdf-v1"),
+    32,
+  );
+  for (let i = 0; i < 20_000; i++) {
+    state = sha256(state);
+  }
+  return state;
 }

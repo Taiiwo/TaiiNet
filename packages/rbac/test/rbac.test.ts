@@ -5,6 +5,7 @@ import {
   filterChannelMessages,
   type GovernanceEventInput,
   hasPermission,
+  makeSpaceId,
   Permissions,
   reduceSpaceGovernance,
   resolveMemberPermissions,
@@ -340,5 +341,40 @@ describe("packages/rbac (Causal Permissions, Slow Mode, History & Split-Brain De
         Permissions.SPEAK,
       ),
     ).toBe(true);
+  });
+
+  test("Tier1-S2: Backdated space.create cannot hijack ownership of a self-certifying Space ID", () => {
+    const owner = generateIdentity();
+    const attacker = generateIdentity();
+    const spaceId = makeSpaceId(owner.pubkey, "taii-hq");
+
+    const state = reduceSpaceGovernance([
+      {
+        id: "e-legit",
+        pubkey: owner.pubkey,
+        createdAt: 5000,
+        payload: {
+          action: "space.create",
+          spaceId,
+          name: "Taii HQ",
+          visibility: "public",
+        },
+      },
+      {
+        id: "e-backdated-hijack",
+        pubkey: attacker.pubkey,
+        createdAt: 1,
+        payload: {
+          action: "space.create",
+          spaceId,
+          name: "Hijacked HQ",
+          visibility: "public",
+        },
+      },
+    ])!;
+
+    expect(state).not.toBeNull();
+    expect(state.ownerPubkey).toBe(owner.pubkey);
+    expect(state.name).toBe("Taii HQ");
   });
 });

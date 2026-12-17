@@ -46,7 +46,9 @@ import {
   EpochKeyRing,
   generateIdentity,
   makeEntityId,
+  makeSpaceId,
   type MaterializedDoc,
+  mineHandlePow,
   openFromSender,
   randomLocalId,
   sealSignedEvent,
@@ -266,9 +268,13 @@ export function MicroblogApp() {
   }, []);
 
   const handleUpdateAppPrefs = (next: AppPreferences) => {
+    const privacyChanged = next.privacyMode !== appPrefs.privacyMode;
     setAppPrefs(next);
     saveAppPreferences(next);
     applyAppPreferences(next);
+    if (privacyChanged && typeof window !== "undefined") {
+      window.location.reload();
+    }
   };
 
   const markAllNotificationsRead = () => {
@@ -295,12 +301,19 @@ export function MicroblogApp() {
     const iceTimeoutMs = params.get("iceTimeoutMs")
       ? Number(params.get("iceTimeoutMs"))
       : 8000;
-    const disableWebRTC = params.get("disableWebRTC") === "1";
+    const loadedPrefs = loadAppPreferences();
+    const privacyMode =
+      params.get("privacyMode") === "relay-only"
+        ? "relay-only"
+        : loadedPrefs.privacyMode;
+    const disableWebRTC =
+      params.get("disableWebRTC") === "1" || privacyMode === "relay-only";
     const enablePublicTrackers =
-      params.get("publicTrackers") === "1" ||
-      (!relayParam &&
-        !window.location.hostname.startsWith("127.") &&
-        window.location.hostname !== "localhost");
+      privacyMode !== "relay-only" &&
+      (params.get("publicTrackers") === "1" ||
+        (!relayParam &&
+          !window.location.hostname.startsWith("127.") &&
+          window.location.hostname !== "localhost"));
 
     setBrowserOffline(!navigator.onLine);
 
@@ -326,6 +339,7 @@ export function MicroblogApp() {
         },
         iceTimeoutMs,
         disableWebRTC,
+        privacyMode,
         reconnectMs: 1000,
       });
 
@@ -901,9 +915,13 @@ export function MicroblogApp() {
       }
 
       if (currentOwner !== pubkey) {
+        const powNonce = mineHandlePow(normalized, pubkey, 12);
         await client
           .collection("handles")
-          .put({ handle: normalized, owner: pubkey }, { entityId: normalized });
+          .put(
+            { handle: normalized, owner: pubkey, powNonce },
+            { entityId: normalized },
+          );
       }
       finalHandle = normalized;
     }
@@ -1219,7 +1237,7 @@ export function MicroblogApp() {
     visibility: SpaceVisibility;
   }) => {
     if (!client || !pubkey) return;
-    const spaceId = `srv-${randomLocalId(6)}`;
+    const spaceId = makeSpaceId(pubkey, `srv-${randomLocalId(6)}`);
 
     if (opts.visibility === "private") {
       const ring = EpochKeyRing.create(spaceId);
@@ -1248,11 +1266,14 @@ export function MicroblogApp() {
         ring.topicId,
         ring.getCurrentEpoch(),
       );
-      await client.collection("envelopes").put({
-        topic: ring.topicId,
-        kind: "envelope",
-        envelope: env,
-      });
+      await client.collection("envelopes").put(
+        {
+          topic: ring.topicId,
+          kind: "envelope",
+          envelope: env,
+        },
+        { anonymousOuter: true },
+      );
 
       const rec: LocalPrivateSpaceRecord = {
         spaceId,
@@ -2514,7 +2535,7 @@ export function MicroblogApp() {
                             className="p-4 space-y-3 hover:bg-zinc-900/40 transition"
                           >
                             <div className="flex items-start justify-between gap-2">
-                              {renderAuthorHeader(post.author, post.createdAt)}
+                              {renderAuthorHeader(post.pubkey, post.createdAt)}
                               {isMine && (
                                 <button
                                   type="button"

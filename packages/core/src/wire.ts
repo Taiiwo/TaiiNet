@@ -72,6 +72,8 @@ export type WireFrame =
       to?: string;
       payload: unknown;
       ts: number;
+      /** Ed25519 signature over canonical ephemeral fields (prevents impersonation) */
+      sig?: string;
     };
 
 const textDecoder = new TextDecoder();
@@ -186,6 +188,7 @@ export function encodeFrame(frame: WireFrame): Uint8Array {
         ...(frame.to !== undefined ? { to: frame.to } : {}),
         payload: frame.payload,
         ts: frame.ts,
+        ...(frame.sig !== undefined ? { sig: frame.sig } : {}),
       });
   }
 }

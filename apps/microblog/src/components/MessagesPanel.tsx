@@ -333,11 +333,14 @@ export function MessagesPanel({
     const inboxTopic = deriveInboxTopic(recipientPubkey);
     const topicShort = inboxTopic.replace(/^idx:envelopes:topic:/, "");
     const box = sealForRecipient(client.getIdentity(), recipientPubkey, notice);
-    await client.collection("envelopes").put({
-      topic: topicShort,
-      kind: "box",
-      box,
-    });
+    await client.collection("envelopes").put(
+      {
+        topic: topicShort,
+        kind: "box",
+        box,
+      },
+      { anonymousOuter: true },
+    );
   };
 
   const handleStartDm = async (e: React.FormEvent) => {
@@ -538,11 +541,14 @@ export function MessagesPanel({
     setMsgText("");
     setPendingBlobs([]);
 
-    await client.collection("envelopes").put({
-      topic: activeMeta.topicId,
-      kind: "envelope",
-      envelope,
-    });
+    await client.collection("envelopes").put(
+      {
+        topic: activeMeta.topicId,
+        kind: "envelope",
+        envelope,
+      },
+      { anonymousOuter: true },
+    );
     dmScroll.scrollToBottom("smooth");
 
     // If 1:1 DM, ensure recipient has this DM open via inbox ping on first message

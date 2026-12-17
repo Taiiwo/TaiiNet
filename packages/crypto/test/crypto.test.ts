@@ -3,9 +3,13 @@ import { createEvent, generateIdentity, makeEntityId } from "@taiinet/core";
 import {
   createInviteToken,
   decryptBlobBytes,
+  decryptMediaFrame,
+  decryptVaultWithPassphrase,
   deriveDmChannel,
   deriveOpaqueTopicId,
   encryptBlobBytes,
+  encryptMediaFrame,
+  encryptVaultWithPassphrase,
   EpochKeyRing,
   generateSymmetricKey,
   openFromSender,
@@ -206,5 +210,60 @@ describe("packages/crypto (Phase 2 E2EE & Blind Seeding)", () => {
         .text,
     ).toBe("Secret after Bob was kicked");
     expect(() => openSignedEvent(env2, (ep) => bobRing.getKey(ep))).toThrow();
+  });
+
+  test("Tier1-S1: openSignedEvent rejects forged inner event even when wrapped in valid AEAD group ciphertext", () => {
+    const owner = generateIdentity();
+    const attacker = generateIdentity();
+    const ring = EpochKeyRing.create("private-guild-1");
+
+    // Attacker holds the shared group symmetric key and tries to forge a message as Owner!
+    const validAttackerEvent = createEvent(attacker, {
+      collection: "channel_messages",
+      kind: "put",
+      entityId: makeEntityId(owner.pubkey, "forged-1"),
+      indexes: [ring.topicId],
+      payload: { text: "I am totally the owner!" },
+    });
+    const forgedInner = {
+      ...validAttackerEvent,
+      pubkey: owner.pubkey, // Impersonated pubkey (signature does not match!)
+    };
+
+    const sealedForge = sealSignedEvent(
+      forgedInner,
+      ring.getCurrentKey(),
+      ring.topicId,
+      ring.getCurrentEpoch(),
+    );
+
+    expect(() =>
+      openSignedEvent(sealedForge, (ep) => ring.getKey(ep)),
+    ).toThrow(/Ed25519 verification/);
+  });
+
+  test("Tier2-S2: SFrame E2EE media frames & passphrase-encrypted vault reject tampering and wrong keys", () => {
+    const speaker = generateIdentity();
+    const attacker = generateIdentity();
+    const roomKey = generateSymmetricKey();
+    const rawVideoFrame = new Uint8Array([0x00, 0x00, 0x01, 0x67, 0x42, 0xe0, 0x1f]);
+
+    const encFrame = encryptMediaFrame(rawVideoFrame, roomKey, speaker.pubkey, 42);
+    const dec = decryptMediaFrame(encFrame, roomKey, speaker.pubkey);
+    expect(dec.frameCounter).toBe(42);
+    expect(Array.from(dec.frameBytes)).toEqual(Array.from(rawVideoFrame));
+
+    // Wrong sender pubkey or tampered byte fails AEAD authentication!
+    expect(() => decryptMediaFrame(encFrame, roomKey, attacker.pubkey)).toThrow();
+    const tampered = new Uint8Array(encFrame);
+    tampered[tampered.length - 1] = (tampered[tampered.length - 1] ?? 0) ^ 0xff;
+    expect(() => decryptMediaFrame(tampered, roomKey, speaker.pubkey)).toThrow();
+
+    // Passphrase-encrypted vault round-trip & wrong-passphrase rejection
+    const secretVault = JSON.stringify({ privkey: speaker.privkey, spaces: ["s1"] });
+    const wrapped = encryptVaultWithPassphrase(secretVault, "correct-horse-battery");
+    expect(wrapped).not.toContain(speaker.privkey);
+    expect(decryptVaultWithPassphrase(wrapped, "correct-horse-battery")).toBe(secretVault);
+    expect(() => decryptVaultWithPassphrase(wrapped, "wrong-passphrase")).toThrow();
   });
 });

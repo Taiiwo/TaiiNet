@@ -4,6 +4,8 @@ export interface WebRTCManagerOptions {
   localPeerId: string;
   iceServers?: RTCIceServer[];
   iceTimeoutMs?: number;
+  /** Optional WebRTC ICE transport policy ("relay" hides host/STUN IPs via TURN) */
+  iceTransportPolicy?: RTCIceTransportPolicy;
   /** Testing/diagnostic override to simulate strict NAT blocking WebRTC */
   disableWebRTC?: boolean;
   sendSignal: (toPeerId: string, topic: string, signal: SignalPayload) => void;
@@ -151,7 +153,12 @@ export class WebRTCManager {
     remotePeerId: string,
     topic: string,
   ): RTCPeerConnection {
-    const pc = new RTCPeerConnection({ iceServers: this.iceServers });
+    const pc = new RTCPeerConnection({
+      iceServers: this.iceServers,
+      ...(this.opts.iceTransportPolicy
+        ? { iceTransportPolicy: this.opts.iceTransportPolicy }
+        : {}),
+    });
 
     const timer = setTimeout(() => {
       const entry = this.pending.get(remotePeerId);

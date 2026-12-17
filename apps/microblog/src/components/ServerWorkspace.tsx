@@ -289,7 +289,7 @@ export function ServerWorkspace({
   }, []);
 
   // Decrypt Private Server events OR read Public Server collections
-  const { govInputs, allMessages, cardOverrides, undecryptableEnvelopes } =
+  const { govInputs, allMessages, rawCardOverrides, undecryptableEnvelopes } =
     useMemo(() => {
       if (!isPrivate) {
         const gInputs: GovernanceEventInput[] = govDocs.map((d) => ({
@@ -304,7 +304,8 @@ export function ServerWorkspace({
           createdAt: d.createdAt,
           spaceId: d.spaceId,
           channelId: d.channelId,
-          author: d.author,
+          // Always trust cryptographically verified Ed25519 event.pubkey, never unverified payload.author
+          author: d.pubkey,
           text: d.text,
           tags: d.tags ?? [],
           title: d.title,
@@ -314,21 +315,31 @@ export function ServerWorkspace({
           folderPath: d.folderPath,
           attachments: d.attachments,
         }));
-        const cardMap = new Map<string, ChannelCardStatePayload>();
+        const cardMap = new Map<
+          string,
+          ChannelCardStatePayload & { updatedByPubkey: string; updatedAt: number }
+        >();
         for (const c of cardStateDocs) {
-          cardMap.set(c.messageId, c);
+          cardMap.set(c.messageId, {
+            ...c,
+            updatedByPubkey: c.pubkey,
+            updatedAt: c.updatedAt,
+          });
         }
         return {
           govInputs: gInputs,
           allMessages: msgs,
-          cardOverrides: cardMap,
+          rawCardOverrides: cardMap,
           undecryptableEnvelopes: 0,
         };
       }
 
       const gInputs: GovernanceEventInput[] = [];
       const msgs: UnifiedChannelMessage[] = [];
-      const cardMap = new Map<string, ChannelCardStatePayload>();
+      const cardMap = new Map<
+        string,
+        ChannelCardStatePayload & { updatedByPubkey: string; updatedAt: number }
+      >();
       let skipped = 0;
 
       if (keyring) {
@@ -354,7 +365,8 @@ export function ServerWorkspace({
                 createdAt: inner.createdAt,
                 spaceId: p.spaceId,
                 channelId: p.channelId,
-                author: p.author,
+                // Always bind display author to verified inner Ed25519 signer!
+                author: inner.pubkey,
                 text: p.text,
                 tags: p.tags ?? [],
                 title: p.title,
@@ -366,7 +378,14 @@ export function ServerWorkspace({
               });
             } else if (inner.collection === "channel_card_state") {
               const p = inner.payload as ChannelCardStatePayload;
-              cardMap.set(p.messageId, p);
+              const prev = cardMap.get(p.messageId);
+              if (!prev || inner.createdAt >= prev.updatedAt) {
+                cardMap.set(p.messageId, {
+                  ...p,
+                  updatedByPubkey: inner.pubkey,
+                  updatedAt: inner.createdAt,
+                });
+              }
             }
           } catch {
             skipped++;
@@ -377,7 +396,7 @@ export function ServerWorkspace({
       return {
         govInputs: gInputs,
         allMessages: msgs,
-        cardOverrides: cardMap,
+        rawCardOverrides: cardMap,
         undecryptableEnvelopes: skipped,
       };
     }, [isPrivate, govDocs, msgDocs, cardStateDocs, rawEnvelopes, keyring]);
@@ -386,6 +405,32 @@ export function ServerWorkspace({
     () => reduceSpaceGovernance(govInputs),
     [govInputs],
   );
+
+  // Enforce RBAC on channel_card_state (Kanban columns/tags/pins):
+  // Only accept card updates from non-banned users who either authored the message
+  // OR hold SEND_MESSAGES / MANAGE_MESSAGES in that channel!
+  const cardOverrides = useMemo(() => {
+    const out = new Map<string, ChannelCardStatePayload>();
+    if (!spaceState) return out;
+    const msgAuthorById = new Map<string, string>();
+    for (const m of allMessages) {
+      msgAuthorById.set(m.entityId, m.pubkey);
+    }
+    for (const [msgId, state] of rawCardOverrides.entries()) {
+      const actor = state.updatedByPubkey;
+      if (spaceState.bannedPubkeys.has(actor)) continue;
+      const perms = resolveMemberPermissions(spaceState, actor, state.channelId);
+      const isMsgAuthor = msgAuthorById.get(msgId) === actor;
+      if (
+        isMsgAuthor ||
+        hasPermission(perms, Permissions.MANAGE_MESSAGES) ||
+        hasPermission(perms, Permissions.SEND_MESSAGES)
+      ) {
+        out.set(msgId, state);
+      }
+    }
+    return out;
+  }, [rawCardOverrides, spaceState, allMessages]);
 
   const emitGovernance = async (action: GovernanceAction) => {
     const payload: SpaceGovernancePayload = {
@@ -408,11 +453,14 @@ export function ServerWorkspace({
         keyring.topicId,
         keyring.getCurrentEpoch(),
       );
-      await client.collection("envelopes").put({
-        topic: keyring.topicId,
-        kind: "envelope",
-        envelope: env,
-      });
+      await client.collection("envelopes").put(
+        {
+          topic: keyring.topicId,
+          kind: "envelope",
+          envelope: env,
+        },
+        { anonymousOuter: true },
+      );
     } else {
       await client.collection("space_governance").put(payload);
     }
@@ -818,11 +866,14 @@ export function ServerWorkspace({
         keyring.topicId,
         keyring.getCurrentEpoch(),
       );
-      await client.collection("envelopes").put({
-        topic: keyring.topicId,
-        kind: "envelope",
-        envelope: env,
-      });
+      await client.collection("envelopes").put(
+        {
+          topic: keyring.topicId,
+          kind: "envelope",
+          envelope: env,
+        },
+        { anonymousOuter: true },
+      );
     } else {
       await client.collection("channel_messages").put(payload);
     }
@@ -915,11 +966,14 @@ export function ServerWorkspace({
         keyring.topicId,
         keyring.getCurrentEpoch(),
       );
-      await client.collection("envelopes").put({
-        topic: keyring.topicId,
-        kind: "envelope",
-        envelope: env,
-      });
+      await client.collection("envelopes").put(
+        {
+          topic: keyring.topicId,
+          kind: "envelope",
+          envelope: env,
+        },
+        { anonymousOuter: true },
+      );
     } else {
       await client.collection("channel_card_state").put(payload, {
         entityId: `${spaceId}:${activeChannel.id}:${messageId}`,
@@ -1034,11 +1088,14 @@ export function ServerWorkspace({
       ring.topicId,
       ring.getCurrentEpoch(),
     );
-    await client.collection("envelopes").put({
-      topic: ring.topicId,
-      kind: "envelope",
-      envelope: env,
-    });
+    await client.collection("envelopes").put(
+      {
+        topic: ring.topicId,
+        kind: "envelope",
+        envelope: env,
+      },
+      { anonymousOuter: true },
+    );
   };
 
   const checkpointGovernanceUnderNewEpoch = async (ring: EpochKeyRing) => {
@@ -1105,11 +1162,14 @@ export function ServerWorkspace({
           space: updatedRec,
         };
         const box = sealForRecipient(client.getIdentity(), m.pubkey, notice);
-        await client.collection("envelopes").put({
-          topic: inboxTopic,
-          kind: "box",
-          box,
-        });
+        await client.collection("envelopes").put(
+          {
+            topic: inboxTopic,
+            kind: "box",
+            box,
+          },
+          { anonymousOuter: true },
+        );
       }
     }
   };
@@ -1512,6 +1572,12 @@ export function ServerWorkspace({
               pubkey={pubkey}
               displayName={displayName}
               canSpeak={hasPermission(myChannelPerms, Permissions.SPEAK)}
+              canSpeakPeer={(pk) =>
+                hasPermission(
+                  resolveMemberPermissions(spaceState, pk, activeChannel.id),
+                  Permissions.SPEAK,
+                )
+              }
               canVideo={hasPermission(myChannelPerms, Permissions.VIDEO_STREAM)}
               allowAudience={activeChannel.allowAudience}
               isModerator={hasPermission(

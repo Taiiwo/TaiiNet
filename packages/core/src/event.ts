@@ -20,6 +20,8 @@ export interface UnsignedTaiiEvent {
   entityId?: string;
   indexes: string[];
   payload: Record<string, unknown>;
+  /** Optional causal parent event IDs (hash-chain DAG pointers for omission detection) */
+  prev?: string[];
 }
 
 export interface TaiiEvent extends UnsignedTaiiEvent {
@@ -34,6 +36,8 @@ export interface CreateEventInput {
   indexes: string[];
   payload: Record<string, unknown>;
   createdAt?: number;
+  /** Optional causal parent event IDs on the same topic(s) */
+  prev?: string[];
 }
 
 export type EventVerificationResult =
@@ -66,13 +70,27 @@ export function computeEventId(unsigned: UnsignedTaiiEvent): string {
   if (unsigned.entityId !== undefined) {
     canonicalPayload.entityId = unsigned.entityId;
   }
+  if (unsigned.prev && unsigned.prev.length > 0) {
+    canonicalPayload.prev = unsigned.prev;
+  }
   return sha256Hex(canonicalBytes(canonicalPayload));
+}
+
+export function normalizePrevIds(prev?: readonly string[]): string[] | undefined {
+  if (!prev || prev.length === 0) return undefined;
+  const set = new Set<string>();
+  for (const id of prev) {
+    if (isValidHex64(id)) set.add(id);
+  }
+  const sorted = Array.from(set).sort().slice(0, 8);
+  return sorted.length > 0 ? sorted : undefined;
 }
 
 export function createEvent(
   identity: Identity,
   input: CreateEventInput,
 ): TaiiEvent {
+  const normalizedPrev = normalizePrevIds(input.prev);
   const unsigned: UnsignedTaiiEvent = {
     v: 1,
     pubkey: identity.pubkey,
@@ -82,6 +100,7 @@ export function createEvent(
     ...(input.entityId !== undefined ? { entityId: input.entityId } : {}),
     indexes: normalizeIndexes(input.indexes),
     payload: input.payload,
+    ...(normalizedPrev ? { prev: normalizedPrev } : {}),
   };
   const id = computeEventId(unsigned);
   const sig = signHash(id, identity.privkey);
@@ -161,6 +180,16 @@ export function verifyEvent(
   if (!isPlainObject(raw.payload)) {
     return { ok: false, reason: "payload must be a plain object" };
   }
+  if (raw.prev !== undefined) {
+    if (!Array.isArray(raw.prev) || raw.prev.length > 8) {
+      return { ok: false, reason: "invalid prev causal parent array" };
+    }
+    for (const p of raw.prev) {
+      if (!isValidHex64(p)) {
+        return { ok: false, reason: "invalid prev event id hash" };
+      }
+    }
+  }
 
   const event = raw as unknown as TaiiEvent;
   let expectedId: string;
@@ -174,6 +203,7 @@ export function verifyEvent(
       ...(event.entityId !== undefined ? { entityId: event.entityId } : {}),
       indexes: event.indexes,
       payload: event.payload,
+      ...(event.prev && event.prev.length > 0 ? { prev: event.prev } : {}),
     });
   } catch (err) {
     return {
@@ -234,4 +264,121 @@ export function verifyEntityOwnership(
   if (!event.entityId) return false;
   const owner = parseEntityOwner(event.entityId, ownership);
   return owner !== null && owner === event.pubkey;
+}
+
+export interface EphemeralSignatureInput {
+  id: string;
+  topic: string;
+  from: string;
+  pubkey: string;
+  to?: string;
+  payload: unknown;
+  ts: number;
+}
+
+/**
+ * Computes canonical SHA-256 digest of an Ephemeral frame for Ed25519 signing.
+ */
+export function computeEphemeralHash(input: EphemeralSignatureInput): string {
+  const canonical: Record<string, unknown> = {
+    v: 1,
+    kind: "ephemeral",
+    id: input.id,
+    topic: input.topic,
+    from: input.from,
+    pubkey: input.pubkey,
+    payload: input.payload,
+    ts: input.ts,
+  };
+  if (input.to !== undefined) {
+    canonical.to = input.to;
+  }
+  return sha256Hex(canonicalBytes(canonical));
+}
+
+export function signEphemeralFrame(
+  input: EphemeralSignatureInput,
+  privkeyHex: string,
+): string {
+  return signHash(computeEphemeralHash(input), privkeyHex);
+}
+
+export function verifyEphemeralFrame(
+  input: EphemeralSignatureInput & { sig?: string },
+  opts?: { maxAgeMs?: number; now?: number },
+): boolean {
+  if (!input.sig || !isValidHex64(input.pubkey) || !isValidHex128(input.sig)) {
+    return false;
+  }
+  const now = opts?.now ?? Date.now();
+  const maxAgeMs = opts?.maxAgeMs ?? 5 * 60_000;
+  if (
+    typeof input.ts !== "number" ||
+    !Number.isFinite(input.ts) ||
+    Math.abs(now - input.ts) > maxAgeMs
+  ) {
+    return false;
+  }
+  try {
+    const hash = computeEphemeralHash(input);
+    return verifyHash(hash, input.sig, input.pubkey);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Counts leading zero bits in a 64-char hex SHA-256 hash (for lightweight anti-squatting PoW).
+ */
+export function countLeadingZeroBits(hexHash: string): number {
+  let bits = 0;
+  for (let i = 0; i < hexHash.length; i++) {
+    const nibble = Number.parseInt(hexHash[i]!, 16);
+    if (Number.isNaN(nibble)) return bits;
+    if (nibble === 0) {
+      bits += 4;
+    } else {
+      if ((nibble & 0x8) === 0) bits += 1;
+      if ((nibble & 0xc) === 0) bits += 1;
+      if ((nibble & 0xe) === 0) bits += 1;
+      break;
+    }
+  }
+  return bits;
+}
+
+/**
+ * Computes a lightweight Proof-of-Work nonce binding `(handle, ownerPubkey)` to deter
+ * automated handle squatting without any central server.
+ */
+export function mineHandlePow(
+  handle: string,
+  ownerPubkey: string,
+  difficultyBits = 12,
+): string {
+  for (let n = 0; n < 2_000_000; n++) {
+    const nonce = n.toString(36);
+    const h = sha256Hex(
+      utf8ToBytes(`taiinet-handle-pow-v1:${handle}:${ownerPubkey}:${nonce}`),
+    );
+    if (countLeadingZeroBits(h) >= difficultyBits) {
+      return nonce;
+    }
+  }
+  return "0";
+}
+
+export function verifyHandlePow(
+  handle: string,
+  ownerPubkey: string,
+  nonce: unknown,
+  difficultyBits = 12,
+): boolean {
+  if (typeof nonce !== "string" || nonce.length === 0 || nonce.length > 32) {
+    return false;
+  }
+  const h = sha256Hex(
+    utf8ToBytes(`taiinet-handle-pow-v1:${handle}:${ownerPubkey}:${nonce}`),
+  );
+  return countLeadingZeroBits(h) >= difficultyBits;
 }

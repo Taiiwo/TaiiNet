@@ -1,5 +1,9 @@
 import {
+  canonicalBytes,
   FrameType,
+  type Identity,
+  sha256Hex,
+  signHash,
   type TaiiEvent,
   type WireFrame,
 } from "@taiinet/core";
@@ -66,6 +70,7 @@ export class HttpRelayLink implements PeerLink {
   private readonly baseUrl: string;
   private readonly getWebRTCPeerCount: () => number;
   private readonly hasPendingWebRTC: () => boolean;
+  private readonly transportIdentity?: Identity;
   private localPeerId = "";
   private helloComplete = false;
   private helloPromise: Promise<boolean> | null = null;
@@ -89,6 +94,7 @@ export class HttpRelayLink implements PeerLink {
     baseUrl: string,
     opts?: {
       localPeerId?: string;
+      transportIdentity?: Identity;
       getWebRTCPeerCount?: () => number;
       hasPendingWebRTC?: () => boolean;
     },
@@ -96,6 +102,7 @@ export class HttpRelayLink implements PeerLink {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     this.id = `http:${this.baseUrl}`;
     this.localPeerId = opts?.localPeerId ?? "";
+    this.transportIdentity = opts?.transportIdentity;
     this.getWebRTCPeerCount = opts?.getWebRTCPeerCount ?? (() => 0);
     this.hasPendingWebRTC = opts?.hasPendingWebRTC ?? (() => false);
 
@@ -179,14 +186,40 @@ export class HttpRelayLink implements PeerLink {
     this.frameCb?.(frame, byteLength);
   }
 
+  private buildAuthHeaders(
+    method: string,
+    route: string,
+    peerId: string,
+  ): Record<string, string> {
+    if (!this.transportIdentity || !peerId) return {};
+    const ts = Date.now();
+    const digest = sha256Hex(
+      canonicalBytes({
+        v: 1,
+        kind: "http-peer-auth",
+        method: method.toUpperCase(),
+        route: route.replace(/^\/+/, ""),
+        peerId,
+        ts,
+      }),
+    );
+    const sig = signHash(digest, this.transportIdentity.privkey);
+    return {
+      "x-taiinet-pubkey": this.transportIdentity.pubkey,
+      "x-taiinet-ts": String(ts),
+      "x-taiinet-sig": sig,
+    };
+  }
+
   private async postJson<T>(path: string, body: unknown): Promise<T | null> {
     if (!this.open) return null;
     const raw = JSON.stringify(body);
     this.bytesSent += raw.length;
     try {
+      const authHeaders = this.buildAuthHeaders("POST", path, this.localPeerId);
       const res = await fetch(`${this.baseUrl}${path}`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...authHeaders },
         body: raw,
       });
       if (!res.ok) {
@@ -548,7 +581,10 @@ export class HttpRelayLink implements PeerLink {
     let gotSignals = false;
     let gotActivity = false;
     try {
-      const res = await fetch(`${this.baseUrl}/poll?${params.toString()}`);
+      const authHeaders = this.buildAuthHeaders("GET", "poll", this.localPeerId);
+      const res = await fetch(`${this.baseUrl}/poll?${params.toString()}`, {
+        headers: authHeaders,
+      });
       if (res.ok) {
         this.consecutiveErrors = 0;
         const data = (await res.json()) as {

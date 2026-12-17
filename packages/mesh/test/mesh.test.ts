@@ -424,4 +424,236 @@ describe("packages/mesh integration & simulation tests", () => {
     nodeB.close();
     nodeC.close();
   });
+
+  test("Tier1-S3: FrameType.Hello uses ephemeral transport key (never leaks permanent pubkey) and unsigned/forged Ephemeral frames are rejected", async () => {
+    const alice = generateIdentity();
+    const bob = generateIdentity();
+    const sA = new MemoryAdapter();
+    const sB = new MemoryAdapter();
+    await Promise.all([sA.init(), sB.init()]);
+
+    const nodeA = new MeshNode({
+      pubkey: alice.pubkey,
+      privkey: alice.privkey,
+      storage: sA,
+      disableWebRTC: true,
+    });
+    const nodeB = new MeshNode({
+      pubkey: bob.pubkey,
+      privkey: bob.privkey,
+      storage: sB,
+      disableWebRTC: true,
+    });
+
+    const [linkA, linkB] = createInMemoryLinkPair(nodeA.peerId, nodeB.peerId);
+    const hellosSeenAtB: any[] = [];
+    const origOnFrame = linkB.onFrame.bind(linkB);
+    linkB.onFrame = (cb) => {
+      origOnFrame((frame, len) => {
+        if (frame.type === FrameType.Hello) hellosSeenAtB.push(frame);
+        cb(frame, len);
+      });
+    };
+
+    const receivedEph: any[] = [];
+    nodeB.onEphemeral("eph:stage:sec", (m) => receivedEph.push(m));
+    nodeA.subscribe(["eph:stage:sec"]);
+    nodeB.subscribe(["eph:stage:sec"]);
+
+    nodeA.attachLink(linkA, false);
+    nodeB.attachLink(linkB, false);
+    await wait(60);
+
+    // 1. Hello must NEVER expose Alice's permanent identity pubkey!
+    expect(hellosSeenAtB.length).toBe(1);
+    expect(hellosSeenAtB[0].pubkey).not.toBe(alice.pubkey);
+
+    // 2. Unsigned/forged Ephemeral claiming Alice's pubkey is rejected!
+    linkA.send({
+      type: FrameType.Ephemeral,
+      id: "eph-forged-1",
+      topic: "eph:stage:sec",
+      from: nodeA.peerId,
+      pubkey: alice.pubkey,
+      payload: { kind: "stage.hello", role: "speaker" },
+      ts: Date.now(),
+    });
+    await wait(50);
+    expect(receivedEph.length).toBe(0);
+    expect(nodeB.getStats().eventsDroppedInvalid).toBeGreaterThanOrEqual(1);
+
+    // 3. Properly signed Ephemeral from nodeA succeeds!
+    nodeA.publishEphemeral("eph:stage:sec", { kind: "stage.hello", role: "audience" });
+    await waitFor(() => receivedEph.length === 1);
+    expect(receivedEph[0].pubkey).toBe(alice.pubkey);
+
+    nodeA.close();
+    nodeB.close();
+  });
+
+  test("Tier2-S1: Causal hash-chain (prev) detects selective omission by a censoring peer and auto-fetches the missing parent from an honest peer", async () => {
+    const author = generateIdentity();
+    const sVictim = new MemoryAdapter();
+    const sHonest = new MemoryAdapter();
+    const sCensor = new MemoryAdapter();
+    await Promise.all([sVictim.init(), sHonest.init(), sCensor.init()]);
+
+    const topic = "idx:posts:*";
+    const ev1 = createEvent(author, {
+      collection: "posts",
+      kind: "put",
+      entityId: makeEntityId(author.pubkey, "msg-1"),
+      indexes: [topic],
+      payload: { text: "Censored message #1" },
+      createdAt: 1000,
+    });
+    const ev2 = createEvent(author, {
+      collection: "posts",
+      kind: "put",
+      entityId: makeEntityId(author.pubkey, "msg-2"),
+      indexes: [topic],
+      payload: { text: "Follow-up message #2" },
+      createdAt: 2000,
+      prev: [ev1.id],
+    });
+
+    const victim = new MeshNode({
+      peerId: "peer-victim",
+      pubkey: generateIdentity().pubkey,
+      storage: sVictim,
+      disableWebRTC: true,
+    });
+    const honest = new MeshNode({
+      peerId: "peer-honest",
+      pubkey: generateIdentity().pubkey,
+      storage: sHonest,
+      disableWebRTC: true,
+    });
+    const censor = new MeshNode({
+      peerId: "peer-censor",
+      pubkey: generateIdentity().pubkey,
+      storage: sCensor,
+      disableWebRTC: true,
+    });
+
+    victim.subscribe([topic]);
+    honest.subscribe([topic]);
+    censor.subscribe([topic]);
+
+    const [vhV, vhH] = createInMemoryLinkPair("peer-victim", "peer-honest");
+    const [vcV, vcC] = createInMemoryLinkPair("peer-victim", "peer-censor");
+    victim.attachLink(vhV, false);
+    honest.attachLink(vhH, false);
+    victim.attachLink(vcV, false);
+    censor.attachLink(vcC, false);
+    await wait(50);
+
+    // Honest receives ev1 AFTER initial connect (without gossiping to Victim), simulating
+    // a new event that Censor selectively omitted before forwarding ev2!
+    await sHonest.putEvent(ev1);
+    expect(await sVictim.hasEvent(ev1.id)).toBe(false);
+
+    // Censor forwards ONLY ev2 (omitting ev1!)
+    vcC.send({ type: FrameType.Event, event: ev2 });
+
+    // Victim detects the missing causal parent ev1 and automatically fetches it from Honest!
+    await waitFor(async () => await sVictim.hasEvent(ev1.id));
+    expect(await sVictim.hasEvent(ev2.id)).toBe(true);
+    expect(victim.getStats().causalOmissionsDetected).toBeGreaterThanOrEqual(1);
+
+    victim.close();
+    honest.close();
+    censor.close();
+  });
+
+  test("Tier3-S1: Dandelion++ stem phase routes locally published event to 1 random neighbor first before fluffing to remaining peers", async () => {
+    const author = generateIdentity();
+    const sSrc = new MemoryAdapter();
+    const sP1 = new MemoryAdapter();
+    const sP2 = new MemoryAdapter();
+    const sP3 = new MemoryAdapter();
+    await Promise.all([sSrc.init(), sP1.init(), sP2.init(), sP3.init()]);
+
+    const topic = "idx:posts:*";
+    const src = new MeshNode({
+      peerId: "peer-src",
+      pubkey: author.pubkey,
+      storage: sSrc,
+      disableWebRTC: true,
+      dandelionStem: true,
+      dandelionDelayMs: 140,
+    });
+    const p1 = new MeshNode({ peerId: "peer-1", pubkey: generateIdentity().pubkey, storage: sP1, disableWebRTC: true });
+    const p2 = new MeshNode({ peerId: "peer-2", pubkey: generateIdentity().pubkey, storage: sP2, disableWebRTC: true });
+    const p3 = new MeshNode({ peerId: "peer-3", pubkey: generateIdentity().pubkey, storage: sP3, disableWebRTC: true });
+
+    for (const n of [src, p1, p2, p3]) n.subscribe([topic]);
+
+    const pairs = [
+      createInMemoryLinkPair("peer-src", "peer-1"),
+      createInMemoryLinkPair("peer-src", "peer-2"),
+      createInMemoryLinkPair("peer-src", "peer-3"),
+    ];
+    src.attachLink(pairs[0]![0], false);
+    p1.attachLink(pairs[0]![1], false);
+    src.attachLink(pairs[1]![0], false);
+    p2.attachLink(pairs[1]![1], false);
+    src.attachLink(pairs[2]![0], false);
+    p3.attachLink(pairs[2]![1], false);
+    await wait(50);
+
+    const ev = createEvent(author, {
+      collection: "posts",
+      kind: "put",
+      entityId: makeEntityId(author.pubkey, "dandelion-1"),
+      indexes: [topic],
+      payload: { text: "Dandelion++ stem broadcast" },
+    });
+    src.publishEvent(ev);
+
+    // Immediately after publish (during stem window), ONLY 1 randomly selected peer has it!
+    await wait(25);
+    const earlyCount = (
+      await Promise.all([
+        sP1.hasEvent(ev.id),
+        sP2.hasEvent(ev.id),
+        sP3.hasEvent(ev.id),
+      ])
+    ).filter(Boolean).length;
+    expect(earlyCount).toBe(1);
+
+    // After fluff delay elapses, all 3 peers receive it!
+    await waitFor(
+      async () =>
+        (await sP1.hasEvent(ev.id)) &&
+        (await sP2.hasEvent(ev.id)) &&
+        (await sP3.hasEvent(ev.id)),
+    );
+
+    src.close();
+    p1.close();
+    p2.close();
+    p3.close();
+  });
+
+  test("Tier3-S2: privacyMode='relay-only' disables public trackers and direct WebRTC while reporting relay-only mode", async () => {
+    const id = generateIdentity();
+    const storage = new MemoryAdapter();
+    await storage.init();
+
+    const node = new MeshNode({
+      pubkey: id.pubkey,
+      privkey: id.privkey,
+      storage,
+      privacyMode: "relay-only",
+      publicTrackers: ["wss://tracker.openwebtorrent.com"],
+    });
+
+    const stats = node.getStats();
+    expect(stats.privacyMode).toBe("relay-only");
+    expect(stats.publicTrackers).toBe(0);
+    expect(stats.webrtcPeers).toBe(0);
+
+    node.close();
+  });
 });

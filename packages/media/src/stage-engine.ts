@@ -13,6 +13,11 @@ export interface StageRemoteStream {
   isRelayed: boolean;
 }
 
+export interface MediaFrameCipher {
+  encrypt(frameBytes: Uint8Array, senderPubkey: string, counter: number): Uint8Array;
+  decrypt(encoded: Uint8Array, senderPubkey: string): { frameBytes: Uint8Array };
+}
+
 export interface StageEngineSnapshot {
   roomId: string;
   connected: boolean;
@@ -24,6 +29,7 @@ export interface StageEngineSnapshot {
   screenOn: boolean;
   handRaised: boolean;
   maxChildren: number;
+  e2eeActive: boolean;
   participants: StageParticipantInfo[];
   topology: DaisyChainTopology;
   localStream: MediaStream | null;
@@ -40,6 +46,12 @@ export interface StageMediaEngineOptions {
   maxChildren?: number;
   uplinkScore?: number;
   iceServers?: RTCIceServer[];
+  /** Optional WebRTC ICE transport policy ("relay" hides host/STUN IPs via TURN) */
+  iceTransportPolicy?: RTCIceTransportPolicy;
+  /** Optional RBAC authorizer: returns false if a pubkey is NOT permitted to act as a speaker */
+  canSpeak?: (pubkey: string) => boolean;
+  /** Optional SFrame-style E2EE WebRTC frame cipher (encryptMediaFrame/decryptMediaFrame) */
+  frameCipher?: MediaFrameCipher;
   onStateChange?: (snapshot: StageEngineSnapshot) => void;
 }
 
@@ -85,7 +97,14 @@ export class StageMediaEngine {
   private readonly pubkey: string;
   private readonly displayName?: string;
   private readonly iceServers: RTCIceServer[];
+  private readonly iceTransportPolicy?: RTCIceTransportPolicy;
+  private readonly canSpeakCb?: (pubkey: string) => boolean;
+  private readonly frameCipher?: MediaFrameCipher;
+  private frameCounter = 0;
   private readonly onStateChangeCb?: (snapshot: StageEngineSnapshot) => void;
+  /** Relays demoted to uplinkScore=0 after failing downstream packet delivery checks */
+  private readonly demotedRelays = new Set<string>();
+  private readonly relayLastBytes = new Map<string, { bytes: number; stallChecks: number }>();
 
   private role: StageRole;
   private maxChildren: number;
@@ -135,6 +154,9 @@ export class StageMediaEngine {
     this.uplinkScore = opts.uplinkScore ?? (opts.maxChildren === 0 ? 0 : 100);
     this.joinedAt = Date.now();
     this.iceServers = opts.iceServers ?? DEFAULT_ICE_SERVERS;
+    this.iceTransportPolicy = opts.iceTransportPolicy;
+    this.canSpeakCb = opts.canSpeak;
+    this.frameCipher = opts.frameCipher;
     this.onStateChangeCb = opts.onStateChange;
 
     this.mesh.subscribe([this.topic]);
@@ -146,6 +168,7 @@ export class StageMediaEngine {
     this.broadcastHello();
     this.heartbeatTimer = setInterval(() => {
       this.pruneStaleParticipants();
+      void this.monitorUpstreamRelayHealth();
       this.broadcastHello();
     }, 2500);
     this.emitSnapshot();
@@ -212,19 +235,28 @@ export class StageMediaEngine {
 
     if (p.kind === "stage.hello") {
       const existed = this.participants.has(msg.from);
+      // Enforce RBAC speaker authorization: non-authorized peers cannot self-promote to speaker!
+      const effectiveRole: StageRole =
+        p.role === "speaker" && this.canSpeakCb && !this.canSpeakCb(msg.pubkey)
+          ? "audience"
+          : p.role === "speaker"
+            ? "speaker"
+            : "audience";
+      const safeMaxChildren = Math.max(0, Math.min(8, Math.floor(Number(p.maxChildren) || 0)));
+      const safeUplinkScore = Math.max(0, Math.min(300, Number(p.uplinkScore) || 0));
       this.participants.set(msg.from, {
         info: {
           peerId: msg.from,
           pubkey: msg.pubkey,
-          role: p.role,
-          maxChildren: p.maxChildren,
-          uplinkScore: p.uplinkScore,
+          role: effectiveRole,
+          maxChildren: safeMaxChildren,
+          uplinkScore: safeUplinkScore,
           joinedAt: p.joinedAt,
-          handRaised: p.handRaised,
-          micOn: p.micOn,
-          camOn: p.camOn,
-          screenOn: p.screenOn,
-          displayName: p.displayName,
+          handRaised: Boolean(p.handRaised),
+          micOn: effectiveRole === "speaker" && Boolean(p.micOn),
+          camOn: effectiveRole === "speaker" && Boolean(p.camOn),
+          screenOn: effectiveRole === "speaker" && Boolean(p.screenOn),
+          displayName: typeof p.displayName === "string" ? p.displayName.slice(0, 64) : undefined,
         },
         lastSeen: Date.now(),
       });
@@ -249,8 +281,65 @@ export class StageMediaEngine {
     }
   }
 
+  /**
+   * Monitors inbound RTP byte delivery from our assigned upstream daisy-chain relay.
+   * If a malicious/broken Tier-1/Tier-2 relay silently drops frames while speakers are active,
+   * we demote its local uplink score to 0 and recompute the tree to route around it!
+   */
+  private async monitorUpstreamRelayHealth(): Promise<void> {
+    if (this.closed || this.role !== "audience") return;
+    const parentId = this.topology.parentByPeer[this.mesh.peerId];
+    if (!parentId) return;
+    // Only monitor non-speaker audience relays
+    const parentInfo = this.participants.get(parentId)?.info;
+    if (!parentInfo || parentInfo.role === "speaker") return;
+    const anySpeakerActive = Array.from(this.participants.values()).some(
+      (e) =>
+        e.info.role === "speaker" &&
+        (e.info.micOn || e.info.camOn || e.info.screenOn),
+    );
+    if (!anySpeakerActive) return;
+
+    const pc = this.peerConnections.get(`relay:${parentId}`);
+    if (!pc || typeof pc.getStats !== "function") return;
+    try {
+      const stats = await pc.getStats();
+      let totalInboundBytes = 0;
+      stats.forEach((report: any) => {
+        if (report.type === "inbound-rtp" && typeof report.bytesReceived === "number") {
+          totalInboundBytes += report.bytesReceived;
+        }
+      });
+      const prev = this.relayLastBytes.get(parentId);
+      if (prev && totalInboundBytes <= prev.bytes) {
+        const stalls = prev.stallChecks + 1;
+        this.relayLastBytes.set(parentId, { bytes: totalInboundBytes, stallChecks: stalls });
+        if (stalls >= 3) {
+          this.demoteRelayPeer(parentId);
+        }
+      } else {
+        this.relayLastBytes.set(parentId, { bytes: totalInboundBytes, stallChecks: 0 });
+      }
+    } catch {
+      // ignore stats errors on closing connections
+    }
+  }
+
+  /** Demotes a stalling or censoring relay peer locally so the tree routes around it. */
+  demoteRelayPeer(peerId: string): void {
+    if (this.demotedRelays.has(peerId)) return;
+    this.demotedRelays.add(peerId);
+    this.cleanupPeerConnections(peerId);
+    this.recomputeTopology();
+    this.emitSnapshot();
+  }
+
   private recomputeTopology(): void {
-    const list = Array.from(this.participants.values()).map((e) => e.info);
+    const list = Array.from(this.participants.values()).map((e) =>
+      this.demotedRelays.has(e.info.peerId)
+        ? { ...e.info, uplinkScore: 0, maxChildren: 0 }
+        : e.info,
+    );
     this.topology = computeDaisyChainTree(list, 3);
     this.reconcilePeerConnections();
   }
@@ -350,13 +439,20 @@ export class StageMediaEngine {
     const existing = this.peerConnections.get(key);
     if (existing) return existing;
 
-    const pc = new RTCPeerConnection({ iceServers: this.iceServers });
+    const pc = new RTCPeerConnection({
+      iceServers: this.iceServers,
+      ...(this.iceTransportPolicy
+        ? { iceTransportPolicy: this.iceTransportPolicy }
+        : {}),
+      ...(this.frameCipher ? ({ encodedInsertableStreams: true } as any) : {}),
+    });
     this.peerConnections.set(key, pc);
 
     const outgoingTracks = this.getTracksToForward(channel);
     const outStream = new MediaStream(outgoingTracks);
     for (const track of outgoingTracks) {
-      pc.addTrack(track, outStream);
+      const sender = pc.addTrack(track, outStream);
+      this.attachSenderSFrame(sender);
     }
 
     pc.onicecandidate = (ev) => {
@@ -374,8 +470,9 @@ export class StageMediaEngine {
     };
 
     pc.ontrack = (ev) => {
-      const stream = ev.streams[0] ?? new MediaStream([ev.track]);
       const participant = this.participants.get(remotePeerId)?.info;
+      this.attachReceiverSFrame(ev.receiver, participant?.pubkey ?? remotePeerId);
+      const stream = ev.streams[0] ?? new MediaStream([ev.track]);
       this.remoteStreams.set(remotePeerId, {
         peerId: remotePeerId,
         pubkey: participant?.pubkey ?? remotePeerId,
@@ -659,12 +756,70 @@ export class StageMediaEngine {
       screenOn: this.screenOn,
       handRaised: this.handRaised,
       maxChildren: this.maxChildren,
+      e2eeActive: Boolean(this.frameCipher),
       participants: Array.from(this.participants.values()).map((e) => e.info),
       topology: this.topology,
       localStream: this.localStream,
       remoteStreams: Array.from(this.remoteStreams.values()),
       mediaError: this.mediaError,
     };
+  }
+
+  private attachSenderSFrame(sender: RTCRtpSender): void {
+    if (!this.frameCipher) return;
+    const anySender = sender as any;
+    if (typeof anySender.createEncodedStreams !== "function") return;
+    try {
+      const { readable, writable } = anySender.createEncodedStreams();
+      const cipher = this.frameCipher;
+      const pk = this.pubkey;
+      const transform = new TransformStream({
+        transform: (encodedFrame: any, controller: any) => {
+          try {
+            const plain = new Uint8Array(encodedFrame.data);
+            const enc = cipher.encrypt(plain, pk, ++this.frameCounter);
+            encodedFrame.data = enc.buffer.slice(
+              enc.byteOffset,
+              enc.byteOffset + enc.byteLength,
+            );
+            controller.enqueue(encodedFrame);
+          } catch {
+            // drop frame on cipher error
+          }
+        },
+      });
+      void readable.pipeThrough(transform).pipeTo(writable).catch(() => {});
+    } catch {
+      // browser without insertable streams
+    }
+  }
+
+  private attachReceiverSFrame(receiver: RTCRtpReceiver, senderPubkey: string): void {
+    if (!this.frameCipher) return;
+    const anyReceiver = receiver as any;
+    if (typeof anyReceiver.createEncodedStreams !== "function") return;
+    try {
+      const { readable, writable } = anyReceiver.createEncodedStreams();
+      const cipher = this.frameCipher;
+      const transform = new TransformStream({
+        transform: (encodedFrame: any, controller: any) => {
+          try {
+            const raw = new Uint8Array(encodedFrame.data);
+            const { frameBytes } = cipher.decrypt(raw, senderPubkey);
+            encodedFrame.data = frameBytes.buffer.slice(
+              frameBytes.byteOffset,
+              frameBytes.byteOffset + frameBytes.byteLength,
+            );
+            controller.enqueue(encodedFrame);
+          } catch {
+            // drop tampered / unauthenticated media frames!
+          }
+        },
+      });
+      void readable.pipeThrough(transform).pipeTo(writable).catch(() => {});
+    } catch {
+      // browser without insertable streams
+    }
   }
 
   private emitSnapshot(): void {

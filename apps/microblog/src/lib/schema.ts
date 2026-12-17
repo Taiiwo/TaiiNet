@@ -6,8 +6,10 @@ import {
   defineSchema,
   type EncryptedEnvelope,
   type GovernanceAction,
+  parseSpaceOwner,
   type SealedBox,
   type SpaceVisibility,
+  verifyHandlePow,
 } from "taiinet";
 
 export interface ProfilePayload {
@@ -24,6 +26,8 @@ export interface HandleClaimPayload {
   owner: string;
   claimedAt?: number;
   claimEventId?: string;
+  /** Lightweight anti-squatting Proof-of-Work nonce */
+  powNonce?: string;
 }
 
 export interface PostPayload {
@@ -128,6 +132,8 @@ export interface StageAnnouncementPayload {
 }
 
 const HANDLE_RE = /^[a-z0-9_]{2,32}$/;
+const HANDLE_EPOCH_FLOOR_MS = Date.UTC(2025, 0, 1);
+const MAX_HANDLE_RACE_WINDOW_MS = 15 * 60_000;
 
 export function normalizeHandle(raw: string): string {
   return raw.trim().replace(/^@+/, "").toLowerCase();
@@ -153,7 +159,13 @@ export const microblogSchema = defineSchema({
     reduce: ({ existing, deleted, event }) => {
       const entityId = event.entityId;
       if (!entityId || !HANDLE_RE.test(entityId)) return null;
-      if (event.createdAt > Date.now() + 5 * 60_000) return null;
+      // Anti-backdating & anti-future-dating bounds on self-reported clocks
+      if (
+        event.createdAt < HANDLE_EPOCH_FLOOR_MS ||
+        event.createdAt > Date.now() + 5 * 60_000
+      ) {
+        return null;
+      }
 
       if (event.kind === "delete") {
         if (!existing || deleted) return null;
@@ -165,6 +177,19 @@ export const microblogSchema = defineSchema({
       const owner = String(event.payload.owner ?? "");
       if (handle !== entityId || owner !== event.pubkey) return null;
 
+      // Verify PoW nonce if supplied (reject forged/invalid nonces)
+      if (
+        event.payload.powNonce !== undefined &&
+        !verifyHandlePow(handle, owner, event.payload.powNonce, 12)
+      ) {
+        return null;
+      }
+
+      const powNonce =
+        typeof event.payload.powNonce === "string"
+          ? event.payload.powNonce
+          : undefined;
+
       if (!existing || deleted) {
         return {
           data: {
@@ -172,6 +197,7 @@ export const microblogSchema = defineSchema({
             owner,
             claimedAt: event.createdAt,
             claimEventId: event.id,
+            ...(powNonce ? { powNonce } : {}),
           },
           deleted: false,
         };
@@ -193,14 +219,22 @@ export const microblogSchema = defineSchema({
                   owner,
                   claimedAt: event.createdAt,
                   claimEventId: event.id,
+                  ...(powNonce ? { powNonce } : {}),
                 }
               : existing,
           deleted: false,
         };
       }
 
+      // Bounded 15-minute race window prevents retroactive backdated handle hijacking:
+      // simultaneous claims during network propagation still converge deterministically,
+      // while attackers cannot backdate by hours/days/years to steal established handles!
+      const existingClaimedAt = Number(existing.claimedAt ?? Number.MAX_SAFE_INTEGER);
+      if (existingClaimedAt - event.createdAt > MAX_HANDLE_RACE_WINDOW_MS) {
+        return null;
+      }
       const existingOrder = {
-        createdAt: Number(existing.claimedAt ?? Number.MAX_SAFE_INTEGER),
+        createdAt: existingClaimedAt,
         id: String(existing.claimEventId ?? ""),
       };
       if (
@@ -215,6 +249,7 @@ export const microblogSchema = defineSchema({
             owner,
             claimedAt: event.createdAt,
             claimEventId: event.id,
+            ...(powNonce ? { powNonce } : {}),
           },
           deleted: false,
         };
@@ -242,6 +277,9 @@ export const microblogSchema = defineSchema({
     validate: {
       text: { $type: "string", $len: { $gte: 1, $lte: 280 } },
     },
+    // Cryptographically bind payload.author to the Ed25519 signer (prevents impersonation)
+    customValidate: (ev) =>
+      ev.kind === "delete" || ev.payload.author === ev.pubkey,
   }),
   reactions: defineCollection<ReactionPayload>({
     mode: "set",
@@ -266,8 +304,15 @@ export const microblogSchema = defineSchema({
     indexes: ["visibility", "owner"],
     globalIndex: true,
     validate: {
-      spaceId: { $type: "string", $len: { $gte: 2, $lte: 80 } },
+      spaceId: { $type: "string", $len: { $gte: 2, $lte: 120 } },
       name: { $type: "string", $len: { $gte: 1, $lte: 64 } },
+    },
+    customValidate: (ev) => {
+      if (ev.kind === "delete") return true;
+      if (ev.payload.owner !== ev.pubkey) return false;
+      const sid = String(ev.payload.spaceId ?? "");
+      const boundOwner = parseSpaceOwner(sid);
+      return !boundOwner || boundOwner === ev.pubkey;
     },
   }),
   space_governance: defineCollection<SpaceGovernancePayload>({
@@ -276,7 +321,7 @@ export const microblogSchema = defineSchema({
     indexes: ["spaceId"],
     globalIndex: false,
     validate: {
-      spaceId: { $type: "string", $len: { $gte: 2, $lte: 80 } },
+      spaceId: { $type: "string", $len: { $gte: 2, $lte: 120 } },
       action: { $type: "string", $len: { $gte: 3, $lte: 40 } },
     },
   }),
@@ -286,10 +331,12 @@ export const microblogSchema = defineSchema({
     indexes: ["spaceId", "channelId", "threadId"],
     globalIndex: false,
     validate: {
-      spaceId: { $type: "string", $len: { $gte: 2, $lte: 80 } },
+      spaceId: { $type: "string", $len: { $gte: 2, $lte: 120 } },
       channelId: { $type: "string", $len: { $gte: 1, $lte: 64 } },
       text: { $type: "string", $len: { $gte: 1, $lte: 4000 } },
     },
+    customValidate: (ev) =>
+      ev.kind === "delete" || ev.payload.author === ev.pubkey,
   }),
   channel_card_state: defineCollection<ChannelCardStatePayload>({
     mode: "lww",
@@ -297,14 +344,14 @@ export const microblogSchema = defineSchema({
     indexes: ["spaceId", "channelId"],
     globalIndex: false,
     validate: {
-      spaceId: { $type: "string", $len: { $gte: 2, $lte: 80 } },
+      spaceId: { $type: "string", $len: { $gte: 2, $lte: 120 } },
       channelId: { $type: "string", $len: { $gte: 1, $lte: 64 } },
       messageId: { $type: "string", $len: { $gte: 2, $lte: 160 } },
     },
   }),
   envelopes: defineCollection<EnvelopePayload>({
     mode: "log",
-    ownership: "author",
+    ownership: "any",
     indexes: ["topic"],
     globalIndex: false,
     validate: {
@@ -317,9 +364,11 @@ export const microblogSchema = defineSchema({
     indexes: ["scope", "spaceId", "hostPubkey", "status"],
     globalIndex: true,
     validate: {
-      stageId: { $type: "string", $len: { $gte: 2, $lte: 80 } },
+      stageId: { $type: "string", $len: { $gte: 2, $lte: 120 } },
       title: { $type: "string", $len: { $gte: 1, $lte: 100 } },
     },
+    customValidate: (ev) =>
+      ev.kind === "delete" || ev.payload.hostPubkey === ev.pubkey,
   }),
 });
 

@@ -65,6 +65,10 @@ export function reduceEvent(
 ): ReduceResult {
   const ownership = resolveOwnership(def);
 
+  if (def.customValidate && !def.customValidate(event)) {
+    return { status: "ignored", reason: "event failed custom collection validator" };
+  }
+
   if (def.mode === "log") {
     if (def.validate && !matchesQuery(event.payload, def.validate)) {
       return { status: "ignored", reason: "payload failed collection validator" };

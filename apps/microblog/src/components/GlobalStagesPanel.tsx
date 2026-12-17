@@ -180,6 +180,10 @@ export function GlobalStagesPanel({
         pubkey={pubkey}
         displayName={displayName}
         canSpeak={isPermittedSpeaker}
+        canSpeakPeer={(pk) =>
+          pk === activeStage.hostPubkey ||
+          (activeStage.speakerPubkeys ?? []).includes(pk)
+        }
         canVideo={isPermittedSpeaker}
         allowAudience={activeStage.allowAudience}
         isModerator={activeStage.hostPubkey === pubkey}

@@ -59,6 +59,11 @@ export interface PutOptions {
   entityId?: string;
   localId?: string;
   createdAt?: number;
+  /**
+   * Signs the outer event with a fresh throwaway Ed25519 keypair (ideal for blind-seeded
+   * encrypted `envelopes` so relays & mesh peers cannot correlate sender pubkey <-> room).
+   */
+  anonymousOuter?: boolean;
 }
 
 export interface TaiiNetOptions<TSchema extends TaiiSchema> {
@@ -73,6 +78,8 @@ export interface TaiiNetOptions<TSchema extends TaiiSchema> {
   iceServers?: RTCIceServer[];
   iceTimeoutMs?: number;
   disableWebRTC?: boolean;
+  privacyMode?: "standard" | "relay-only";
+  dandelionStem?: boolean;
   targetDegree?: number;
   maxDegree?: number;
   reconnectMs?: number;
@@ -131,37 +138,43 @@ export class CollectionHandle<T extends Record<string, unknown>> {
       );
     }
 
-    const identity = this.client.getIdentity();
+    const signingIdentity = opts?.anonymousOuter
+      ? generateIdentity()
+      : this.client.getIdentity();
     const ownership = resolveOwnership(this.def);
 
     let entityId: string;
     if (this.def.mode === "set" && this.def.uniqueBy?.length) {
-      entityId = deriveSetEntityId(identity.pubkey, this.def.uniqueBy, payload);
+      entityId = deriveSetEntityId(signingIdentity.pubkey, this.def.uniqueBy, payload);
     } else if (ownership === "self") {
-      entityId = identity.pubkey;
+      entityId = signingIdentity.pubkey;
     } else if (opts?.entityId) {
       entityId = opts.entityId;
     } else {
-      entityId = makeEntityId(identity.pubkey, opts?.localId);
+      entityId = makeEntityId(signingIdentity.pubkey, opts?.localId);
     }
 
     const existing = await this.client.getStorage().getEntity(this.name, entityId);
     const newIndexes = extractIndexes(this.name, this.def, payload, {
-      pubkey: identity.pubkey,
+      pubkey: signingIdentity.pubkey,
       entityId,
     });
     const combinedIndexes = normalizeIndexes([
       ...(existing?.indexes ?? []),
       ...newIndexes,
     ]);
+    const prev = opts?.anonymousOuter
+      ? undefined
+      : this.client.getCausalParents(combinedIndexes);
 
-    const event = createEvent(identity, {
+    const event = createEvent(signingIdentity, {
       collection: this.name,
       kind: this.def.mode === "log" ? "event" : "put",
       entityId,
       indexes: combinedIndexes,
       payload,
       createdAt: opts?.createdAt,
+      ...(prev ? { prev } : {}),
     });
 
     const entity = await this.client.commitLocalEvent(event);
@@ -295,6 +308,8 @@ export class TaiiNetClient<TSchema extends TaiiSchema> {
   private readonly opts: TaiiNetOptions<TSchema>;
   private readonly watchers = new Set<ActiveWatcher>();
   private readonly topicRefCounts = new Map<string, number>();
+  /** Latest known event IDs per topic for causal hash-chain (`prev`) omission detection */
+  private readonly topicHeads = new Map<string, string[]>();
   private readonly statsListeners = new Set<(stats: TaiiNetStats) => void>();
   private initialized = false;
   private offline = false;
@@ -338,6 +353,7 @@ export class TaiiNetClient<TSchema extends TaiiSchema> {
 
     this.mesh = new MeshNode({
       pubkey: this.identity.pubkey,
+      privkey: this.identity.privkey,
       storage: this.storage,
       relays: this.opts.relays,
       publicTrackers: this.opts.publicTrackers,
@@ -345,6 +361,8 @@ export class TaiiNetClient<TSchema extends TaiiSchema> {
       iceServers: this.opts.iceServers,
       iceTimeoutMs: this.opts.iceTimeoutMs,
       disableWebRTC: this.opts.disableWebRTC,
+      privacyMode: this.opts.privacyMode,
+      dandelionStem: this.opts.dandelionStem,
       targetDegree: this.opts.targetDegree,
       maxDegree: this.opts.maxDegree,
       reconnectMs: this.opts.reconnectMs,
@@ -373,6 +391,7 @@ export class TaiiNetClient<TSchema extends TaiiSchema> {
   async importRecoveryKey(key: string): Promise<Identity> {
     const imported = importIdentity(key);
     this.identity = imported;
+    this.mesh?.updateIdentity(imported);
     await this.storage.setMeta(IDENTITY_META_KEY, exportIdentity(imported));
     return imported;
   }
@@ -406,6 +425,9 @@ export class TaiiNetClient<TSchema extends TaiiSchema> {
   private validateIncomingEvent(event: TaiiEvent): boolean {
     const def = this.schema.collections[event.collection];
     if (!def) return false;
+    if (def.customValidate && !def.customValidate(event)) {
+      return false;
+    }
     const ownership = resolveOwnership(def);
     if (def.mode !== "log" && !verifyEntityOwnership(event, ownership)) {
       return false;
@@ -418,9 +440,34 @@ export class TaiiNetClient<TSchema extends TaiiSchema> {
     return true;
   }
 
+  /** Records latest event ID as the causal head for its indexed topics. */
+  private recordTopicHeads(event: TaiiEvent): void {
+    for (const topic of event.indexes) {
+      const prev = this.topicHeads.get(topic) ?? [];
+      const next = [event.id, ...prev.filter((id) => id !== event.id)].slice(0, 2);
+      this.topicHeads.set(topic, next);
+    }
+  }
+
+  /** Returns up to 4 recent parent event IDs across the given topics for causal linking. */
+  getCausalParents(topics: readonly string[]): string[] | undefined {
+    const parents = new Set<string>();
+    for (const t of topics) {
+      const heads = this.topicHeads.get(t);
+      if (!heads) continue;
+      for (const id of heads) {
+        parents.add(id);
+        if (parents.size >= 4) break;
+      }
+      if (parents.size >= 4) break;
+    }
+    return parents.size > 0 ? Array.from(parents) : undefined;
+  }
+
   async commitLocalEvent(event: TaiiEvent): Promise<MaterializedEntity> {
     const inserted = await this.storage.putEvent(event);
     if (inserted) this.localEventCount++;
+    this.recordTopicHeads(event);
 
     const entity = await this.applyEventToMaterializedView(event);
     if (!entity) {
@@ -459,6 +506,7 @@ export class TaiiNetClient<TSchema extends TaiiSchema> {
     const existing = await this.storage.getEntity(event.collection, entityId);
     const res = reduceEvent(def, existing, event);
     if (res.status !== "applied") return null;
+    this.recordTopicHeads(event);
 
     await this.storage.putEntity(res.entity);
     this.localEventCount = await this.storage.countEvents();

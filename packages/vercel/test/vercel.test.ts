@@ -450,4 +450,33 @@ describe("packages/vercel rolling-window adapter & HTTP transport", () => {
       srv.stop(true);
     }
   });
+
+  test("Tier1-S4: Self-certifying p-<24hex> peerId rejects unauthenticated/spoofed /signal and /poll with 401", async () => {
+    const router = new VercelTaiiNetRouter();
+    const victimId = generateIdentity();
+    const victimPeerId = `p-${victimId.pubkey.slice(0, 24)}`;
+
+    // Attacker tries to drain victim's signal inbox without Ed25519 proof -> 401!
+    const spoofPoll = await router.handle(
+      new Request(`http://localhost/api/taiinet/poll?peerId=${victimPeerId}&since=0`),
+      ["poll"],
+    );
+    expect(spoofPoll.status).toBe(401);
+
+    // Attacker tries to spoof a WebRTC signal from victimPeerId -> 401!
+    const spoofSignal = await router.handle(
+      new Request("http://localhost/api/taiinet/signal", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          from: victimPeerId,
+          to: "p-000000000000000000000000",
+          topic: "idx:posts:*",
+          signal: { kind: "offer", sdp: { type: "offer", sdp: "v=0" } },
+        }),
+      }),
+      ["signal"],
+    );
+    expect(spoofSignal.status).toBe(401);
+  });
 });

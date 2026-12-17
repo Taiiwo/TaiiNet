@@ -424,4 +424,37 @@ describe("packages/core", () => {
       expect(Array.from(decoded.data)).toEqual([0x61, 0x00, 0x01, 0xff]);
     }
   });
+
+  test("Tier2-S3: Causal prev hash-chain validation and anti-squatting Handle PoW", async () => {
+    const { mineHandlePow, verifyHandlePow } = await import("../src/index.ts");
+    const alice = generateIdentity();
+    const bob = generateIdentity();
+
+    // Causal `prev` is cryptographically bound into event.id + Ed25519 sig
+    const p1 = createEvent(alice, {
+      collection: "posts",
+      kind: "put",
+      entityId: makeEntityId(alice.pubkey, "c1"),
+      indexes: ["idx:posts:*"],
+      payload: { text: "first" },
+    });
+    const p2 = createEvent(alice, {
+      collection: "posts",
+      kind: "put",
+      entityId: makeEntityId(alice.pubkey, "c2"),
+      indexes: ["idx:posts:*"],
+      payload: { text: "second" },
+      prev: [p1.id],
+    });
+    expect(verifyEvent(p2).ok).toBe(true);
+    // Stripping or altering prev breaks the event hash!
+    expect(verifyEvent({ ...p2, prev: [] }).ok).toBe(false);
+    expect(verifyEvent({ ...p2, prev: ["not-a-hex-hash"] }).ok).toBe(false);
+
+    // Handle PoW mines cleanly and binds strictly to (handle, ownerPubkey)
+    const nonce = mineHandlePow("alice", alice.pubkey, 10);
+    expect(verifyHandlePow("alice", alice.pubkey, nonce, 10)).toBe(true);
+    expect(verifyHandlePow("alice", bob.pubkey, nonce, 10)).toBe(false);
+    expect(verifyHandlePow("other", alice.pubkey, nonce, 10)).toBe(false);
+  });
 });

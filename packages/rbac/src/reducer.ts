@@ -168,6 +168,33 @@ export const DEFAULT_KANBAN_COLUMNS = [
   "Done",
 ];
 
+const HEX_64_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Creates a self-certifying Server/Space ID (`<ownerPubkey>:<slug>`) so nobody can
+ * hijack ownership of a public server with a backdated `space.create` event.
+ */
+export function makeSpaceId(ownerPubkey: string, slug: string): string {
+  const cleanSlug = slug
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 32) || "space";
+  return `${ownerPubkey}:${cleanSlug}`;
+}
+
+/**
+ * Extracts the cryptographically bound owner pubkey from a self-certifying `spaceId`,
+ * or returns `null` for legacy/unprefixed IDs.
+ */
+export function parseSpaceOwner(spaceId: string): string | null {
+  const colon = spaceId.indexOf(":");
+  if (colon !== 64) return null;
+  const prefix = spaceId.slice(0, 64);
+  return HEX_64_RE.test(prefix) ? prefix : null;
+}
+
 export function getHighestRoleRank(state: SpaceState, pubkey: string): number {
   if (pubkey === state.ownerPubkey) return Number.MAX_SAFE_INTEGER;
   const member = state.members[pubkey];
@@ -271,7 +298,12 @@ export function reduceSpaceGovernance(
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   });
 
-  const genesis = sorted.find((e) => e.payload.action === "space.create");
+  const genesis = sorted.find((e) => {
+    if (e.payload.action !== "space.create") return false;
+    const expectedOwner = parseSpaceOwner(e.payload.spaceId);
+    if (expectedOwner && e.pubkey !== expectedOwner) return false;
+    return true;
+  });
   if (!genesis || genesis.payload.action !== "space.create") return null;
 
   const g = genesis.payload;

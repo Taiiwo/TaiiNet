@@ -1,8 +1,13 @@
 "use client";
 
 import React from "react";
-import { Bell, Moon, Radio, SlidersHorizontal, Sun, Type, X } from "lucide-react";
-import type { AppPreferences, FontSizeScale, ThemeMode } from "@/lib/preferences";
+import { Bell, Moon, Radio, ShieldCheck, SlidersHorizontal, Sun, Type, X } from "lucide-react";
+import type {
+  AppPreferences,
+  FontSizeScale,
+  NetworkPrivacyMode,
+  ThemeMode,
+} from "@/lib/preferences";
 
 interface AppSettingsModalProps {
   prefs: AppPreferences;
@@ -22,6 +27,8 @@ export function AppSettingsModal({
   const setTheme = (theme: ThemeMode) => onChangePrefs({ ...prefs, theme });
   const setFontSize = (fontSize: FontSizeScale) =>
     onChangePrefs({ ...prefs, fontSize });
+  const setPrivacyMode = (privacyMode: NetworkPrivacyMode) =>
+    onChangePrefs({ ...prefs, privacyMode });
 
   return (
     <div
@@ -164,6 +171,45 @@ export function AppSettingsModal({
               <option value={3}>3 peers (Recommended — earns higher tier)</option>
               <option value={4}>4 peers (High uplink broadcaster helper)</option>
             </select>
+          </div>
+
+          {/* Network & IP Privacy Mode */}
+          <div className="space-y-2 pt-2 border-t border-zinc-800">
+            <div className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-widest text-zinc-500">
+              <ShieldCheck className="h-3 w-3 text-emerald-400" /> Network &amp;
+              IP Privacy
+            </div>
+            <div className="grid grid-cols-2 gap-px bg-zinc-800 border border-zinc-800">
+              <button
+                type="button"
+                data-testid="btn-privacy-standard"
+                onClick={() => setPrivacyMode("standard")}
+                className={`py-2 px-2 font-mono text-[11px] transition ${
+                  prefs.privacyMode === "standard"
+                    ? "bg-zinc-100 text-zinc-950 font-semibold"
+                    : "bg-[#09090b] text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                Direct WebRTC P2P
+              </button>
+              <button
+                type="button"
+                data-testid="btn-privacy-relay-only"
+                onClick={() => setPrivacyMode("relay-only")}
+                className={`py-2 px-2 font-mono text-[11px] transition ${
+                  prefs.privacyMode === "relay-only"
+                    ? "bg-emerald-400 text-zinc-950 font-semibold"
+                    : "bg-[#09090b] text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                Hide My IP (Relay-Only)
+              </button>
+            </div>
+            <p className="text-[11px] text-zinc-500 leading-relaxed">
+              {prefs.privacyMode === "relay-only"
+                ? "Direct WebRTC STUN/host ICE and public trackers are disabled. Peers never see your IP (routes via relays; reload to apply)."
+                : "Direct WebRTC offloads bandwidth P2P using ephemeral transport keys & Dandelion++ stem diffusion. Connected peers can see your IP unless you use Relay-Only mode or a VPN."}
+            </p>
           </div>
         </div>
 

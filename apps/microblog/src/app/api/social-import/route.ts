@@ -1,7 +1,76 @@
+import dns from "node:dns/promises";
+import net from "node:net";
 import { NextResponse } from "next/server";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+
+function isPrivateIp(ip: string): boolean {
+  if (net.isIPv4(ip)) {
+    const parts = ip.split(".").map(Number);
+    const a = parts[0] ?? 0;
+    const b = parts[1] ?? 0;
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a >= 224) return true; // multicast/reserved
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    const lower = ip.toLowerCase();
+    if (lower === "::1" || lower === "::") return true;
+    if (lower.startsWith("fc") || lower.startsWith("fd")) return true; // ULA
+    if (lower.startsWith("fe8") || lower.startsWith("fe9") || lower.startsWith("fea") || lower.startsWith("feb")) return true; // link-local
+    if (lower.startsWith("::ffff:")) return isPrivateIp(lower.slice(7));
+    return false;
+  }
+  return true;
+}
+
+/**
+ * SSRF protection: verifies URL is public HTTPS, blocks internal hostnames,
+ * resolves DNS and rejects private/loopback/link-local/metadata IP ranges.
+ */
+async function assertSafePublicHttpsUrl(rawUrl: string): Promise<URL> {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== "https:") {
+    throw new Error("Only https URLs are permitted");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Credentials in URL are not permitted");
+  }
+  if (parsed.port && parsed.port !== "443") {
+    throw new Error("Only standard HTTPS port 443 is permitted");
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "metadata.google.internal"
+  ) {
+    throw new Error("Private/internal hostnames are blocked");
+  }
+  if (net.isIP(host)) {
+    if (isPrivateIp(host)) {
+      throw new Error("Private IP addresses are blocked");
+    }
+    return parsed;
+  }
+  const records = await dns.lookup(host, { all: true });
+  if (records.length === 0) {
+    throw new Error("Could not resolve host");
+  }
+  for (const rec of records) {
+    if (isPrivateIp(rec.address)) {
+      throw new Error("Target host resolves to a private/internal IP address");
+    }
+  }
+  return parsed;
+}
 
 export interface ImportedSocialPost {
   id: string;
@@ -133,9 +202,11 @@ async function fetchMastodonFeed(
   if (!/^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(domain!)) {
     throw new Error(`Invalid Mastodon instance domain: "${domain}"`);
   }
+  await assertSafePublicHttpsUrl(`https://${domain}/`);
 
   const lookupRes = await fetch(
     `https://${domain}/api/v1/accounts/lookup?acct=${encodeURIComponent(username!)}`,
+    { redirect: "error" },
   );
   if (!lookupRes.ok) {
     throw new Error(
@@ -152,6 +223,7 @@ async function fetchMastodonFeed(
 
   const statusesRes = await fetch(
     `https://${domain}/api/v1/accounts/${encodeURIComponent(account.id)}/statuses?exclude_reblogs=true&exclude_replies=true&limit=${Math.min(limit, 40)}`,
+    { redirect: "error" },
   );
   const statuses = statusesRes.ok
     ? ((await statusesRes.json()) as any[])
@@ -211,13 +283,21 @@ export async function GET(req: Request) {
 
   if (mediaUrl) {
     try {
-      const parsed = new URL(mediaUrl);
-      if (parsed.protocol !== "https:") {
-        return NextResponse.json({ error: "Only https media URLs allowed" }, { status: 400 });
-      }
-      const res = await fetch(mediaUrl);
+      const parsed = await assertSafePublicHttpsUrl(mediaUrl);
+      const res = await fetch(parsed.toString(), { redirect: "error" });
       if (!res.ok) {
         return NextResponse.json({ error: "Media fetch failed" }, { status: 502 });
+      }
+      const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+      if (
+        !contentType.startsWith("image/") &&
+        !contentType.startsWith("video/") &&
+        !contentType.startsWith("audio/")
+      ) {
+        return NextResponse.json(
+          { error: "Only public image, video, or audio media URLs are allowed" },
+          { status: 415 },
+        );
       }
       const len = Number(res.headers.get("content-length") ?? "0");
       if (len > 8 * 1024 * 1024) {
@@ -230,13 +310,14 @@ export async function GET(req: Request) {
       return new Response(buf, {
         status: 200,
         headers: {
-          "content-type": res.headers.get("content-type") ?? "application/octet-stream",
+          "content-type": contentType,
+          "x-content-type-options": "nosniff",
         },
       });
     } catch (err) {
       return NextResponse.json(
         { error: err instanceof Error ? err.message : "Media proxy error" },
-        { status: 500 },
+        { status: 400 },
       );
     }
   }

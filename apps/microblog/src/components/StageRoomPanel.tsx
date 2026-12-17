@@ -60,6 +60,8 @@ interface StageRoomPanelProps {
   pubkey: string;
   displayName: string;
   canSpeak: boolean;
+  /** Optional RBAC validator checking whether any remote pubkey is authorized to speak */
+  canSpeakPeer?: (pubkey: string) => boolean;
   canVideo: boolean;
   allowAudience: boolean;
   isModerator: boolean;
@@ -185,6 +187,7 @@ export function StageRoomPanel({
   pubkey,
   displayName,
   canSpeak,
+  canSpeakPeer,
   canVideo,
   allowAudience,
   isModerator,
@@ -235,6 +238,7 @@ export function StageRoomPanel({
       displayName,
       role: effectiveRole,
       maxChildren,
+      canSpeak: canSpeakPeer,
       onStateChange: (snap) => setSnapshot(snap),
     });
     engineRef.current = engine;

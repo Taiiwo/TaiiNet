@@ -1,11 +1,13 @@
 export type ThemeMode = "dark" | "light";
 export type FontSizeScale = "compact" | "default" | "comfortable";
+export type NetworkPrivacyMode = "standard" | "relay-only";
 
 export interface AppPreferences {
   theme: ThemeMode;
   fontSize: FontSizeScale;
   notificationsEnabled: boolean;
   defaultRebroadcastSlots: number;
+  privacyMode: NetworkPrivacyMode;
 }
 
 export const DEFAULT_APP_PREFERENCES: AppPreferences = {
@@ -13,6 +15,7 @@ export const DEFAULT_APP_PREFERENCES: AppPreferences = {
   fontSize: "default",
   notificationsEnabled: true,
   defaultRebroadcastSlots: 3,
+  privacyMode: "standard",
 };
 
 const PREFS_STORAGE_KEY = "taiinet:ui-prefs:v1";
@@ -37,6 +40,8 @@ export function loadAppPreferences(): AppPreferences {
         typeof parsed.defaultRebroadcastSlots === "number"
           ? Math.max(0, Math.min(8, Math.floor(parsed.defaultRebroadcastSlots)))
           : 3,
+      privacyMode:
+        parsed.privacyMode === "relay-only" ? "relay-only" : "standard",
     };
   } catch {
     return { ...DEFAULT_APP_PREFERENCES };

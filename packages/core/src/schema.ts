@@ -34,6 +34,8 @@ export interface CollectionDefinition<
   uniqueBy?: readonly string[];
   /** Stateless Mongo-style validation predicate enforced on write and ingest */
   validate?: QueryFilter;
+  /** Optional custom event-level stateless validator (e.g., binding payload.author === event.pubkey) */
+  customValidate?: (event: TaiiEvent) => boolean;
   /** Optional custom reducer escape hatch */
   reduce?: CustomReducer<T>;
   /** Phantom type carrier for TypeScript schema inference */

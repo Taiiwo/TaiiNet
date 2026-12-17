@@ -1,9 +1,14 @@
 import {
+  canonicalBytes,
   generateIdentity,
+  isValidHex64,
+  isValidHex128,
   Negentropy,
   randomLocalId,
+  sha256Hex,
   type TaiiEvent,
   verifyBlobChunk,
+  verifyHash,
 } from "@taiinet/core";
 import {
   MemoryBlobBackend,
@@ -36,8 +41,60 @@ export interface VercelTaiiNetConfig {
 const CORS_HEADERS: Record<string, string> = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, PUT, OPTIONS",
-  "access-control-allow-headers": "content-type",
+  "access-control-allow-headers":
+    "content-type, x-taiinet-pubkey, x-taiinet-ts, x-taiinet-sig",
 };
+
+const SELF_CERTIFYING_PEER_RE = /^p-[0-9a-f]{24}$/;
+const MAX_AUTH_SKEW_MS = 5 * 60_000;
+
+/**
+ * Statelessly verifies Ed25519 ownership of a self-certifying `p-<24hex>` peerId
+ * across any number of Vercel serverless instances (zero DB lookups, zero shared secrets).
+ */
+function verifyPeerRequestAuth(
+  req: Request,
+  route: string,
+  peerId: string,
+): { ok: true } | { ok: false; reason: string } {
+  const pubkey = req.headers.get("x-taiinet-pubkey");
+  const tsStr = req.headers.get("x-taiinet-ts");
+  const sig = req.headers.get("x-taiinet-sig");
+
+  const requiresAuth = SELF_CERTIFYING_PEER_RE.test(peerId);
+  const hasAnyAuthHeader = Boolean(pubkey || tsStr || sig);
+
+  if (!requiresAuth && !hasAnyAuthHeader) {
+    return { ok: true };
+  }
+  if (!pubkey || !tsStr || !sig) {
+    return { ok: false, reason: "missing peer authentication headers" };
+  }
+  if (!isValidHex64(pubkey) || !isValidHex128(sig)) {
+    return { ok: false, reason: "invalid peer authentication header format" };
+  }
+  if (requiresAuth && peerId !== `p-${pubkey.slice(0, 24)}`) {
+    return { ok: false, reason: "peerId does not match authenticated pubkey" };
+  }
+  const ts = Number(tsStr);
+  if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > MAX_AUTH_SKEW_MS) {
+    return { ok: false, reason: "peer authentication timestamp expired" };
+  }
+  const digest = sha256Hex(
+    canonicalBytes({
+      v: 1,
+      kind: "http-peer-auth",
+      method: req.method.toUpperCase(),
+      route,
+      peerId,
+      ts,
+    }),
+  );
+  if (!verifyHash(digest, sig, pubkey)) {
+    return { ok: false, reason: "invalid peer authentication signature" };
+  }
+  return { ok: true };
+}
 
 function jsonResponse(
   body: unknown,
@@ -213,6 +270,8 @@ export class VercelTaiiNetRouter {
         if (!body.peerId || !Array.isArray(body.topics)) {
           return jsonResponse({ error: "missing peerId or topics" }, 400);
         }
+        const auth = verifyPeerRequestAuth(req, "subscribe", body.peerId);
+        if (!auth.ok) return jsonResponse({ error: auth.reason }, 401);
         const peerLists = await this.store.subscribePeer(body.peerId, body.topics);
         return jsonResponse({ peerLists });
       }
@@ -222,6 +281,8 @@ export class VercelTaiiNetRouter {
         if (!body.peerId || !Array.isArray(body.topics)) {
           return jsonResponse({ error: "missing peerId or topics" }, 400);
         }
+        const auth = verifyPeerRequestAuth(req, "unsubscribe", body.peerId);
+        if (!auth.ok) return jsonResponse({ error: auth.reason }, 401);
         await this.store.unsubscribePeer(body.peerId, body.topics);
         return jsonResponse({ ok: true });
       }
@@ -236,6 +297,8 @@ export class VercelTaiiNetRouter {
         if (!body.from || !body.to || !body.topic || !body.signal) {
           return jsonResponse({ error: "invalid signal payload" }, 400);
         }
+        const auth = verifyPeerRequestAuth(req, "signal", body.from);
+        if (!auth.ok) return jsonResponse({ error: auth.reason }, 401);
         await this.store.pushSignal({
           from: body.from,
           to: body.to,
@@ -248,6 +311,10 @@ export class VercelTaiiNetRouter {
       if (route === "poll" && req.method === "GET") {
         const url = new URL(req.url);
         const peerId = url.searchParams.get("peerId") ?? "";
+        if (peerId) {
+          const auth = verifyPeerRequestAuth(req, "poll", peerId);
+          if (!auth.ok) return jsonResponse({ error: auth.reason }, 401);
+        }
         const since = Number(url.searchParams.get("since") ?? "0") || 0;
         const topicsParam = url.searchParams.get("topics") ?? "";
         const topics = topicsParam

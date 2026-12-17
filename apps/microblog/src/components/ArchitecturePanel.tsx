@@ -211,33 +211,35 @@ export function ArchitecturePanel({
         <article className="bg-[#0e0e11] p-6 space-y-3">
           <div className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-wider text-emerald-400">
             <EyeOff className="h-3.5 w-3.5" />
-            04 / Plausible Deniability &amp; Multi-Hop Routing
+            04 / Blind Seeding, Ephemeral Transport &amp; IP Privacy
           </div>
           <h2 className="text-base font-semibold text-zinc-100">
-            Ambiguous origin by default across the mesh
+            Zero-metadata private rooms + honest IP-layer controls
           </h2>
           <p className="text-xs text-zinc-400 leading-relaxed">
-            While not full Tor anonymity, nobody on the mesh can be sure where a packet or
-            stream originated unless they control every node on the network (at which point
-            surveillance becomes meaningless). When you receive a post, file chunk, or future
-            voice/video stream, it may come directly from the author or hop through a randomly
-            selected peer — and the recipient cannot tell the difference.
+            Private servers and DMs use XChaCha20-Poly1305 AEAD, anonymous throwaway outer
+            keys, and rotating epoch keys so blind relays see zero content or sender pubkeys.
+            Mesh connections advertise ephemeral session keys and diffuse writes via Dandelion++
+            stem hops. Because direct browser WebRTC exposes peer IPs by nature, Settings includes
+            a one-click <strong className="text-zinc-200">Hide My IP (Relay-Only)</strong> mode
+            that disables STUN/host ICE and public trackers (pair with a VPN/Tor for full anonymity).
           </p>
         </article>
 
         <article className="bg-[#0e0e11] p-6 space-y-3">
           <div className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-wider text-emerald-400">
             <Lock className="h-3.5 w-3.5" />
-            05 / Uncensored &amp; Cryptographically Verified
+            05 / Tamper-Proof, Anti-Censorship &amp; Verifiable
           </div>
           <h2 className="text-base font-semibold text-zinc-100">
-            Ed25519 signatures + SHA-256 content addressing
+            Ed25519 signatures, causal hash-chains &amp; SHA-256 blobs
           </h2>
           <p className="text-xs text-zinc-400 leading-relaxed">
-            Every record is hashed with RFC 8785 canonical JSON and signed with an Ed25519
-            keypair stored locally on your device. Every image, video, and file is split into
-            48 KB SHA-256 content-addressed chunks. Tamper with 1 byte of text or media and
-            every honest peer drops it silently and penalizes the sender.
+            Every record, ephemeral stage frame, and inner encrypted event is hashed with
+            RFC 8785 canonical JSON and Ed25519-verified before rendering. Events carry causal{" "}
+            <code className="text-zinc-300">prev</code> parent hashes so selective omission by a
+            censoring peer is automatically detected and healed from honest peers, while files
+            stream as 48 KB SHA-256 verified chunks.
           </p>
         </article>
 

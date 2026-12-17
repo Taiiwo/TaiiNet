@@ -1,9 +1,13 @@
 import {
   FrameType,
+  generateIdentity,
+  type Identity,
   Negentropy,
   randomLocalId,
+  signEphemeralFrame,
   type TaiiEvent,
   verifyBlobChunk,
+  verifyEphemeralFrame,
   verifyEvent,
   type WireFrame,
 } from "@taiinet/core";
@@ -17,6 +21,8 @@ import { WebTorrentSignaling } from "./webtorrent-signaling.ts";
 export interface MeshNodeOptions {
   peerId?: string;
   pubkey: string;
+  /** Optional Ed25519 private key used to cryptographically sign Ephemeral frames */
+  privkey?: string;
   storage: StorageAdapter;
   role?: "client" | "server";
   /** Target WebRTC active peer degree per topic */
@@ -31,8 +37,23 @@ export interface MeshNodeOptions {
   iceServers?: RTCIceServer[];
   iceTimeoutMs?: number;
   disableWebRTC?: boolean;
+  /**
+   * Network IP privacy mode:
+   * - "standard": direct WebRTC P2P mesh (fastest, uses ephemeral transport keys + Dandelion++ stem diffusion)
+   * - "relay-only": disables direct WebRTC host/STUN ICE & public WebTorrent trackers so no peer learns your IP
+   */
+  privacyMode?: "standard" | "relay-only";
+  /**
+   * Dandelion++ stem-phase diffusion (default true): locally authored events route to 1 random
+   * P2P neighbor first before fluffing to all peers, making origin-IP timing correlation harder.
+   */
+  dandelionStem?: boolean;
+  /** Base fluff failsafe delay in ms after stem hop (default 220ms) */
+  dandelionDelayMs?: number;
   /** Reconnect interval for relays in ms */
   reconnectMs?: number;
+  /** Anti-eclipse periodic WebRTC peer rotation interval in ms (default 120s; 0 disables) */
+  peerRotationMs?: number;
   guardConfig?: Partial<PeerGuardConfig>;
   /** Optional application-level omission validator (returns false to drop & not forward) */
   validateEvent?: (event: TaiiEvent) => boolean;
@@ -72,6 +93,7 @@ export interface MeshStats {
   publicTrackers: number;
   memoryPeers: number;
   natFallback: boolean;
+  privacyMode: "standard" | "relay-only";
   seedersDisconnected: boolean;
   syncStatus: SyncStatus;
   subscribedTopics: string[];
@@ -82,6 +104,7 @@ export interface MeshStats {
   eventsReceived: number;
   eventsSent: number;
   eventsDroppedInvalid: number;
+  causalOmissionsDetected: number;
   negentropySyncsCompleted: number;
 }
 
@@ -101,12 +124,19 @@ interface PendingBlobRequest {
 
 export class MeshNode {
   readonly peerId: string;
-  private readonly pubkey: string;
+  /** Ephemeral per-session transport identity so FrameType.Hello never leaks permanent pubkey <-> IP */
+  private readonly transportIdentity: Identity;
+  private pubkey: string;
+  private privkey?: string;
   private readonly storage: StorageAdapter;
   private readonly role: "client" | "server";
   private readonly targetDegree: number;
   private readonly maxDegree: number;
   private readonly reconnectMs: number;
+  private readonly privacyMode: "standard" | "relay-only";
+  private readonly dandelionStem: boolean;
+  private readonly dandelionDelayMs: number;
+  private readonly fluffTimers = new Set<ReturnType<typeof setTimeout>>();
   private readonly guard: PeerGuard;
   private readonly seenEvents = new LruSet<string>(50_000);
   private readonly seenEphemeral = new LruSet<string>(10_000);
@@ -122,6 +152,11 @@ export class MeshNode {
   private readonly pendingBlobRequests = new Map<string, PendingBlobRequest[]>();
   /** Tracks which peer link introduced a remote peer via PEX for peer-assisted signaling */
   private readonly peerIntroducers = new Map<string, string>();
+  /** Anti-eclipse candidate peer pool discovered per topic */
+  private readonly knownPeersByTopic = new Map<string, Set<string>>();
+  /** Tracks connection open time per WebRTC link for anti-eclipse peer rotation */
+  private readonly linkConnectedAt = new Map<string, number>();
+  private peerRotationTimer: ReturnType<typeof setInterval> | null = null;
 
   private readonly webrtc: WebRTCManager;
   private readonly publicSignaling: WebTorrentSignaling | null = null;
@@ -132,6 +167,7 @@ export class MeshNode {
   private eventsReceived = 0;
   private eventsSent = 0;
   private eventsDroppedInvalid = 0;
+  private causalOmissionsDetected = 0;
   private negentropySyncsCompleted = 0;
   private cumulativeBytesSent = 0;
   private cumulativeBytesReceived = 0;
@@ -141,23 +177,40 @@ export class MeshNode {
   private readonly onStatusChangeCb?: (stats: MeshStats) => void;
 
   constructor(opts: MeshNodeOptions) {
-    this.peerId = opts.peerId ?? `peer-${randomLocalId(8)}`;
+    this.transportIdentity = generateIdentity();
+    this.peerId = opts.peerId ?? `p-${this.transportIdentity.pubkey.slice(0, 24)}`;
     this.pubkey = opts.pubkey;
+    this.privkey = opts.privkey;
     this.storage = opts.storage;
     this.role = opts.role ?? "client";
     this.targetDegree = opts.targetDegree ?? 4;
     this.maxDegree = opts.maxDegree ?? 6;
     this.reconnectMs = opts.reconnectMs ?? 1500;
+    this.privacyMode = opts.privacyMode ?? "standard";
+    this.dandelionStem = opts.dandelionStem ?? true;
+    this.dandelionDelayMs = opts.dandelionDelayMs ?? 220;
     this.guard = new PeerGuard(opts.guardConfig);
     this.validateEventCb = opts.validateEvent;
     this.onEventCb = opts.onEvent;
     this.onStatusChangeCb = opts.onStatusChange;
 
+    const hasTurnServer = Boolean(
+      opts.iceServers?.some((s) => {
+        const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
+        return urls.some((u) => u.startsWith("turn:") || u.startsWith("turns:"));
+      }),
+    );
+    const effectiveDisableWebRTC =
+      opts.disableWebRTC || (this.privacyMode === "relay-only" && !hasTurnServer);
+    const effectiveIcePolicy: RTCIceTransportPolicy | undefined =
+      this.privacyMode === "relay-only" && hasTurnServer ? "relay" : undefined;
+
     this.webrtc = new WebRTCManager({
       localPeerId: this.peerId,
       iceServers: opts.iceServers,
       iceTimeoutMs: opts.iceTimeoutMs,
-      disableWebRTC: opts.disableWebRTC,
+      iceTransportPolicy: effectiveIcePolicy,
+      disableWebRTC: effectiveDisableWebRTC,
       sendSignal: (to, topic, signal) => this.routeSignal(to, topic, signal),
       onPeerLink: (link, topic) => {
         link.subscribedTopics.add(topic);
@@ -172,13 +225,17 @@ export class MeshNode {
       },
     });
 
-    if (opts.publicTrackers && opts.publicTrackers.length > 0) {
+    if (
+      this.privacyMode !== "relay-only" &&
+      opts.publicTrackers &&
+      opts.publicTrackers.length > 0
+    ) {
       this.publicSignaling = new WebTorrentSignaling({
         localPeerId: this.peerId,
         namespace: opts.trackerNamespace,
         trackers: opts.publicTrackers,
         iceServers: opts.iceServers,
-        disableWebRTC: opts.disableWebRTC,
+        disableWebRTC: effectiveDisableWebRTC,
         getConnectedWebRTCCount: () => this.countWebRTCPeers(),
         targetDegree: this.targetDegree,
         onPeerLink: (link, topic) => {
@@ -197,6 +254,13 @@ export class MeshNode {
       for (const url of opts.relays) {
         this.addRelay(url);
       }
+    }
+
+    const rotationMs = opts.peerRotationMs ?? 120_000;
+    if (rotationMs > 0 && !opts.disableWebRTC) {
+      this.peerRotationTimer = setInterval(() => {
+        this.rotateOnePeerSlot();
+      }, rotationMs);
     }
   }
 
@@ -274,6 +338,7 @@ export class MeshNode {
     if (isHttpRelayUrl(url)) {
       const link = new HttpRelayLink(url, {
         localPeerId: this.peerId,
+        transportIdentity: this.transportIdentity,
         getWebRTCPeerCount: () => this.countWebRTCPeers(),
         hasPendingWebRTC: () => this.webrtc.hasPendingHandshakes(),
       });
@@ -360,6 +425,7 @@ export class MeshNode {
     }
 
     this.links.set(link.id, link);
+    this.linkConnectedAt.set(link.id, Date.now());
 
     link.onFrame((frame, byteLength) => {
       void this.handleFrame(link, frame, byteLength);
@@ -378,6 +444,7 @@ export class MeshNode {
       this.cumulativeBytesSent += link.bytesSent;
       this.cumulativeBytesReceived += link.bytesReceived;
       this.links.delete(link.id);
+      this.linkConnectedAt.delete(link.id);
       this.guard.remove(link.remotePeerId ?? link.id);
       for (const key of Array.from(this.activeNegSessions.keys())) {
         if (key.startsWith(`${link.id}:`)) {
@@ -406,10 +473,12 @@ export class MeshNode {
     initiateSync: boolean,
   ): Promise<void> {
     const windowFloor = await this.storage.getWindowFloor();
+    // Advertise ephemeral session transport pubkey (NOT permanent identity pubkey!)
+    // so passive WebRTC/tracker observers cannot map IP <-> user identity.
     link.send({
       type: FrameType.Hello,
       peerId: this.peerId,
-      pubkey: this.pubkey,
+      pubkey: this.transportIdentity.pubkey,
       role: this.role,
       version: 1,
       ...(windowFloor > 0 ? { windowFloor } : {}),
@@ -470,6 +539,41 @@ export class MeshNode {
 
   publishEvent(event: TaiiEvent): void {
     this.seenEvents.add(event.id);
+
+    // Dandelion++ stem-phase diffusion:
+    // When >= 2 direct P2P neighbors are interested, send locally authored events to
+    // 1 random stem peer first, then fluff to remaining peers + servers after a short
+    // randomized jitter — reducing origin-IP timing correlation on the mesh!
+    if (this.dandelionStem && this.dandelionDelayMs > 0) {
+      const eligibleP2P: PeerLink[] = [];
+      for (const link of this.links.values()) {
+        if (!link.isOpen()) continue;
+        if (link.kind !== "webrtc" && link.kind !== "memory") continue;
+        const interested =
+          link.subscribedTopics.has("*") ||
+          event.indexes.some((t) => link.subscribedTopics.has(t));
+        if (interested) eligibleP2P.push(link);
+      }
+
+      if (eligibleP2P.length >= 2) {
+        const stemPeer =
+          eligibleP2P[Math.floor(Math.random() * eligibleP2P.length)]!;
+        stemPeer.send({ type: FrameType.Event, event });
+        this.eventsSent++;
+
+        const jitter = Math.floor(Math.random() * Math.max(20, Math.floor(this.dandelionDelayMs * 0.5)));
+        const delay = this.dandelionDelayMs + jitter;
+        const timer = setTimeout(() => {
+          this.fluffTimers.delete(timer);
+          if (!this.closed) {
+            this.forwardEvent(event, stemPeer.id);
+          }
+        }, delay);
+        this.fluffTimers.add(timer);
+        return;
+      }
+    }
+
     this.forwardEvent(event, null);
   }
 
@@ -581,13 +685,18 @@ export class MeshNode {
     }
   }
 
+  /** Updates the signing identity (e.g., after importing a recovery key). */
+  updateIdentity(identity: { pubkey: string; privkey?: string }): void {
+    this.pubkey = identity.pubkey;
+    this.privkey = identity.privkey;
+  }
+
   /**
-   * Publishes an unpersisted ephemeral message (typing, presence, WebRTC Stage/Voice
-   * SDP/ICE signaling, or tree coordination). Writes 0 bytes to storage/Negentropy.
+   * Publishes an unpersisted, Ed25519-signed ephemeral message (typing, presence,
+   * WebRTC Stage/Voice SDP/ICE signaling, or tree coordination). Writes 0 bytes to storage.
    */
   publishEphemeral(topic: string, payload: unknown, toPeerId?: string): void {
-    const frame: Extract<WireFrame, { type: typeof FrameType.Ephemeral }> = {
-      type: FrameType.Ephemeral,
+    const base = {
       id: `eph-${randomLocalId(8)}`,
       topic,
       from: this.peerId,
@@ -595,6 +704,12 @@ export class MeshNode {
       ...(toPeerId !== undefined ? { to: toPeerId } : {}),
       payload,
       ts: Date.now(),
+    };
+    const sig = this.privkey ? signEphemeralFrame(base, this.privkey) : undefined;
+    const frame: Extract<WireFrame, { type: typeof FrameType.Ephemeral }> = {
+      type: FrameType.Ephemeral,
+      ...base,
+      ...(sig !== undefined ? { sig } : {}),
     };
     this.seenEphemeral.add(frame.id);
     this.forwardEphemeral(frame, null);
@@ -967,6 +1082,28 @@ export class MeshNode {
 
       case FrameType.Ephemeral: {
         if (!frame.id || this.seenEphemeral.has(frame.id)) return;
+        // Cryptographically verify every incoming ephemeral frame so attackers cannot
+        // spoof another user's pubkey, stage role, or voice/video SDP signaling!
+        if (
+          !verifyEphemeralFrame({
+            id: frame.id,
+            topic: frame.topic,
+            from: frame.from,
+            pubkey: frame.pubkey,
+            ...(frame.to !== undefined ? { to: frame.to } : {}),
+            payload: frame.payload,
+            ts: frame.ts,
+            sig: frame.sig,
+          })
+        ) {
+          this.eventsDroppedInvalid++;
+          const penaltyDecision = this.guard.penalize(guardId, 20);
+          if (penaltyDecision === "disconnect") {
+            link.close();
+          }
+          this.emitStatus();
+          return;
+        }
         this.seenEphemeral.add(frame.id);
         if (frame.from && !this.peerIntroducers.has(frame.from)) {
           this.peerIntroducers.set(frame.from, link.id);
@@ -1071,6 +1208,32 @@ export class MeshNode {
       await this.onEventCb?.(event, link.remotePeerId ?? link.id);
     }
 
+    // Causal hash-chain omission detection:
+    // If an event references parent `prev` IDs that we do not have locally, a peer or
+    // relay may have selectively omitted them! Immediately fetch missing parents from
+    // ALL OTHER open links to heal censorship/omission automatically.
+    if (event.prev && event.prev.length > 0) {
+      const missingParents: string[] = [];
+      for (const parentId of event.prev) {
+        if (!this.seenEvents.has(parentId) && !(await this.storage.hasEvent(parentId))) {
+          missingParents.push(parentId);
+        }
+      }
+      if (missingParents.length > 0) {
+        this.causalOmissionsDetected += missingParents.length;
+        const primaryTopic = event.indexes[0] ?? "*";
+        for (const other of this.links.values()) {
+          if (!other.isOpen() || other.id === link.id) continue;
+          other.send({
+            type: FrameType.FetchEvents,
+            topic: primaryTopic,
+            ids: missingParents,
+          });
+        }
+        this.emitStatus();
+      }
+    }
+
     if (gossipForward) {
       this.forwardEvent(event, link.id);
     }
@@ -1110,6 +1273,21 @@ export class MeshNode {
   ): void {
     if (!this.subscribedTopics.has(topic)) return;
 
+    let known = this.knownPeersByTopic.get(topic);
+    if (!known) {
+      known = new Set<string>();
+      this.knownPeersByTopic.set(topic, known);
+    }
+    for (const remotePeerId of peers) {
+      if (remotePeerId !== this.peerId) {
+        known.add(remotePeerId);
+        if (known.size > 128) {
+          const first = known.values().next().value;
+          if (first) known.delete(first);
+        }
+      }
+    }
+
     let activeForTopic = 0;
     const connectedIds = new Set<string>();
     for (const link of this.links.values()) {
@@ -1132,6 +1310,50 @@ export class MeshNode {
       void this.webrtc.connectToPeer(remotePeerId, topic);
       activeForTopic++;
     }
+  }
+
+  /**
+   * Anti-Eclipse defense: periodically rotates 1 oldest WebRTC peer slot toward a random
+   * untried candidate peer (if saturated) so Sybil attackers cannot permanently surround a node.
+   */
+  rotateOnePeerSlot(): boolean {
+    if (this.closed) return false;
+    const webrtcLinks: PeerLink[] = [];
+    const connectedIds = new Set<string>();
+    for (const link of this.links.values()) {
+      if (link.kind === "webrtc" && link.isOpen()) {
+        webrtcLinks.push(link);
+        if (link.remotePeerId) connectedIds.add(link.remotePeerId);
+      }
+    }
+    if (webrtcLinks.length < this.targetDegree) return false;
+
+    // Pick a random untried candidate from any subscribed topic
+    const candidates: { peerId: string; topic: string }[] = [];
+    for (const topic of this.subscribedTopics) {
+      const known = this.knownPeersByTopic.get(topic);
+      if (!known) continue;
+      for (const peerId of known) {
+        if (peerId !== this.peerId && !connectedIds.has(peerId)) {
+          candidates.push({ peerId, topic });
+        }
+      }
+    }
+    if (candidates.length === 0) return false;
+
+    // Evict oldest WebRTC link and dial a random fresh peer
+    webrtcLinks.sort(
+      (a, b) =>
+        (this.linkConnectedAt.get(a.id) ?? 0) -
+        (this.linkConnectedAt.get(b.id) ?? 0),
+    );
+    const oldest = webrtcLinks[0];
+    const picked = candidates[Math.floor(Math.random() * candidates.length)]!;
+    if (oldest) {
+      oldest.close();
+    }
+    void this.webrtc.connectToPeer(picked.peerId, picked.topic);
+    return true;
   }
 
   getStats(): MeshStats {
@@ -1171,6 +1393,7 @@ export class MeshNode {
       publicTrackers,
       memoryPeers,
       natFallback: this.webrtc.natFallback && webrtcPeers === 0,
+      privacyMode: this.privacyMode,
       seedersDisconnected: this.seedersDisconnected,
       syncStatus,
       subscribedTopics: Array.from(this.subscribedTopics).sort(),
@@ -1181,6 +1404,7 @@ export class MeshNode {
       eventsReceived: this.eventsReceived,
       eventsSent: this.eventsSent,
       eventsDroppedInvalid: this.eventsDroppedInvalid,
+      causalOmissionsDetected: this.causalOmissionsDetected,
       negentropySyncsCompleted: this.negentropySyncsCompleted,
     };
   }
@@ -1191,10 +1415,18 @@ export class MeshNode {
 
   close(): void {
     this.closed = true;
+    if (this.peerRotationTimer) {
+      clearInterval(this.peerRotationTimer);
+      this.peerRotationTimer = null;
+    }
     for (const timer of this.reconnectTimers.values()) {
       clearTimeout(timer);
     }
     this.reconnectTimers.clear();
+    for (const timer of this.fluffTimers) {
+      clearTimeout(timer);
+    }
+    this.fluffTimers.clear();
     for (const hash of Array.from(this.pendingBlobRequests.keys())) {
       this.resolvePendingBlob(hash, null);
     }
