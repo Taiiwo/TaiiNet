@@ -11,8 +11,11 @@ import {
   VercelBlobBackend,
 } from "./blob-store.ts";
 import { MemoryVercelStore } from "./memory-store.ts";
+import { ResilientBlobBackend, ResilientVercelStore } from "./resilient-store.ts";
 import type { BlobBackend, RollingStoreStats, VercelBackendStore } from "./types.ts";
 import { UpstashVercelStore } from "./upstash-store.ts";
+
+const STATS_CACHE_TTL_MS = 15_000;
 
 function bytesToBase64(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString("base64");
@@ -36,12 +39,17 @@ const CORS_HEADERS: Record<string, string> = {
   "access-control-allow-headers": "content-type",
 };
 
-function jsonResponse(body: unknown, status = 200): Response {
+function jsonResponse(
+  body: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>,
+): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       "content-type": "application/json",
       ...CORS_HEADERS,
+      ...extraHeaders,
     },
   });
 }
@@ -51,6 +59,10 @@ function jsonResponse(body: unknown, status = 200): Response {
  * - Upstash Redis / Vercel KV (`UPSTASH_REDIS_REST_URL` or `KV_REST_API_URL`)
  * - Vercel Blob (`BLOB_READ_WRITE_TOKEN`) for offloading binary media chunks
  * - Zero-config bounded in-memory rolling fallback when no env vars are set
+ *
+ * External backends are automatically wrapped in circuit breakers (`ResilientVercelStore`
+ * and `ResilientBlobBackend`) so hitting free-tier quota limits (`429` / storage cap)
+ * degrades gracefully to bounded in-memory mode instead of throwing HTTP 500s.
  */
 export function resolveVercelBackends(cfg: VercelTaiiNetConfig = {}): {
   store: VercelBackendStore;
@@ -65,7 +77,10 @@ export function resolveVercelBackends(cfg: VercelTaiiNetConfig = {}): {
   const store: VercelBackendStore =
     cfg.store ??
     (upstashUrl && upstashToken
-      ? new UpstashVercelStore({ url: upstashUrl, token: upstashToken, maxEvents })
+      ? new ResilientVercelStore(
+          new UpstashVercelStore({ url: upstashUrl, token: upstashToken, maxEvents }),
+          new MemoryVercelStore(maxEvents),
+        )
       : new MemoryVercelStore(maxEvents));
 
   let blobStore: BlobBackend;
@@ -73,13 +88,19 @@ export function resolveVercelBackends(cfg: VercelTaiiNetConfig = {}): {
     blobStore = cfg.blobStore;
   } else if (blobToken) {
     const maxBlobMb = cfg.maxBlobMb ?? (Number(env.TAIINET_MAX_BLOB_MB) || 256);
-    blobStore = new VercelBlobBackend(blobToken, maxBlobMb * 1024 * 1024);
+    blobStore = new ResilientBlobBackend(
+      new VercelBlobBackend(blobToken, maxBlobMb * 1024 * 1024),
+      new MemoryBlobBackend(Math.min(maxBlobMb, 16) * 1024 * 1024),
+    );
   } else if (upstashUrl && upstashToken) {
     const maxBlobMb = cfg.maxBlobMb ?? (Number(env.TAIINET_MAX_BLOB_MB) || 8);
-    blobStore = new UpstashBlobBackend(
-      upstashUrl,
-      upstashToken,
-      maxBlobMb * 1024 * 1024,
+    blobStore = new ResilientBlobBackend(
+      new UpstashBlobBackend(
+        upstashUrl,
+        upstashToken,
+        maxBlobMb * 1024 * 1024,
+      ),
+      new MemoryBlobBackend(Math.min(maxBlobMb, 16) * 1024 * 1024),
     );
   } else {
     const maxBlobMb = cfg.maxBlobMb ?? (Number(env.TAIINET_MAX_BLOB_MB) || 16);
@@ -94,6 +115,8 @@ export class VercelTaiiNetRouter {
   private readonly identity = generateIdentity();
   readonly store: VercelBackendStore;
   readonly blobStore: BlobBackend;
+  private cachedStats: RollingStoreStats | null = null;
+  private statsCachedAt = 0;
 
   constructor(cfg: VercelTaiiNetConfig = {}) {
     this.peerId = `vercel-${randomLocalId(6)}`;
@@ -102,13 +125,42 @@ export class VercelTaiiNetRouter {
     this.blobStore = resolved.blobStore;
   }
 
-  async getStats(): Promise<RollingStoreStats> {
+  private invalidateStatsCache(): void {
+    this.cachedStats = null;
+    this.statsCachedAt = 0;
+  }
+
+  private getDegradedState(): { degraded: boolean; degradedReason?: string } {
+    const storeDegraded = this.store.isDegraded?.() ?? false;
+    const blobDegraded = this.blobStore.isDegraded?.() ?? false;
+    const degraded = storeDegraded || blobDegraded;
+    const reason =
+      this.store.getDegradedReason?.() ??
+      this.blobStore.getDegradedReason?.() ??
+      undefined;
+    return degraded ? { degraded: true, ...(reason ? { degradedReason: reason } : {}) } : { degraded: false };
+  }
+
+  async getStats(bypassCache = false): Promise<RollingStoreStats> {
+    const now = Date.now();
+    const { degraded, degradedReason } = this.getDegradedState();
+    if (
+      !bypassCache &&
+      this.cachedStats &&
+      now - this.statsCachedAt < STATS_CACHE_TTL_MS &&
+      (this.cachedStats.degraded ?? false) === degraded
+    ) {
+      return this.cachedStats;
+    }
+
     const [storedEvents, windowFloor, blobBytes] = await Promise.all([
       this.store.countEvents(),
       this.store.getWindowFloor(),
       this.blobStore.getBlobBytes(),
     ]);
-    return {
+    // Re-read degraded state AFTER store calls in case a call just tripped the circuit breaker!
+    const post = this.getDegradedState();
+    const stats: RollingStoreStats = {
       backend: this.store.backend,
       blobBackend: this.blobStore.kind,
       storedEvents,
@@ -116,7 +168,12 @@ export class VercelTaiiNetRouter {
       windowFloor,
       blobBytes,
       maxBlobBytes: this.blobStore.maxBlobBytes,
+      degraded: post.degraded,
+      ...(post.degradedReason ? { degradedReason: post.degradedReason } : {}),
     };
+    this.cachedStats = stats;
+    this.statsCachedAt = now;
+    return stats;
   }
 
   async handle(req: Request, segments: string[]): Promise<Response> {
@@ -129,11 +186,15 @@ export class VercelTaiiNetRouter {
     try {
       if (route === "health" && req.method === "GET") {
         const stats = await this.getStats();
-        return jsonResponse({
-          status: "ok",
-          peerId: this.peerId,
-          ...stats,
-        });
+        return jsonResponse(
+          {
+            status: "ok",
+            peerId: this.peerId,
+            ...stats,
+          },
+          200,
+          { "cache-control": "public, max-age=5, stale-while-revalidate=30" },
+        );
       }
 
       if (route === "hello" && req.method === "POST") {
@@ -194,25 +255,26 @@ export class VercelTaiiNetRouter {
           .map((t) => t.trim())
           .filter(Boolean);
 
-        const [signals, peerLists, events, windowFloor, storedEvents] =
-          await Promise.all([
-            peerId ? this.store.drainSignals(peerId) : Promise.resolve([]),
-            peerId && topics.length > 0
-              ? this.store.getPeerLists(peerId, topics)
-              : Promise.resolve({}),
-            since > 0 && topics.length > 0
-              ? this.store.getRecentTopicEvents(topics, since, 100)
-              : Promise.resolve([]),
-            this.store.getWindowFloor(),
-            this.store.countEvents(),
-          ]);
+        // Use warm-Lambda cached stats for windowFloor/storedEvents to save 2 Upstash commands per poll!
+        const [signals, peerLists, events, stats] = await Promise.all([
+          peerId ? this.store.drainSignals(peerId) : Promise.resolve([]),
+          peerId && topics.length > 0
+            ? this.store.getPeerLists(peerId, topics)
+            : Promise.resolve({}),
+          since > 0 && topics.length > 0
+            ? this.store.getRecentTopicEvents(topics, since, 100)
+            : Promise.resolve([]),
+          this.getStats(),
+        ]);
 
+        const postDegraded = this.getDegradedState();
         return jsonResponse({
           signals,
           peerLists,
           events,
-          windowFloor,
-          storedEvents,
+          windowFloor: stats.windowFloor,
+          storedEvents: stats.storedEvents,
+          degraded: postDegraded.degraded,
           serverTime: Date.now(),
         });
       }
@@ -223,6 +285,9 @@ export class VercelTaiiNetRouter {
           return jsonResponse({ error: "events array required" }, 400);
         }
         const res = await this.store.putEvents(body.events.slice(0, 200));
+        if (res.inserted > 0) {
+          this.invalidateStatsCache();
+        }
         return jsonResponse(res);
       }
 
@@ -235,7 +300,8 @@ export class VercelTaiiNetRouter {
         if (!body.topic || typeof body.data !== "string") {
           return jsonResponse({ error: "topic and data required" }, 400);
         }
-        const windowFloor = await this.store.getWindowFloor();
+        const stats = await this.getStats();
+        const windowFloor = stats.windowFloor;
         const sinceTs = Math.max(windowFloor, body.since ?? 0);
         const items = await this.store.getTopicNegentropyItems(body.topic, sinceTs);
         const neg = new Negentropy(items, { sinceTs });
@@ -290,6 +356,9 @@ export class VercelTaiiNetRouter {
             return jsonResponse({ error: "sha-256 hash mismatch" }, 400);
           }
           const stored = await this.blobStore.putChunk(hash, buf);
+          if (stored) {
+            this.invalidateStatsCache();
+          }
           return jsonResponse({ ok: true, stored });
         }
       }

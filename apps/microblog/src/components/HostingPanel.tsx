@@ -390,6 +390,12 @@ export function HostingPanel({
                             {relay.meta?.maxEvents
                               ? ` · window ${relay.meta.storedEvents ?? 0}/${relay.meta.maxEvents}`
                               : ""}
+                            {relay.meta?.hibernating
+                              ? " · hibernating (0 req/min via WebRTC)"
+                              : ""}
+                            {relay.meta?.degraded
+                              ? " · quota fallback active"
+                              : ""}
                           </>
                         ) : (
                           <>

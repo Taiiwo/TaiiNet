@@ -118,6 +118,7 @@ export class MeshNode {
   private readonly relayUrls = new Set<string>();
   private readonly relayLinks = new Map<string, PeerLink>();
   private readonly reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly relayRetryCounts = new Map<string, number>();
   private readonly pendingBlobRequests = new Map<string, PendingBlobRequest[]>();
   /** Tracks which peer link introduced a remote peer via PEX for peer-assisted signaling */
   private readonly peerIntroducers = new Map<string, string>();
@@ -319,10 +320,14 @@ export class MeshNode {
     if (!this.relayUrls.has(url)) return;
     if (this.reconnectTimers.has(url)) return;
 
+    const attempt = this.relayRetryCounts.get(url) ?? 0;
+    this.relayRetryCounts.set(url, Math.min(attempt + 1, 6));
+    const delay = Math.min(60_000, this.reconnectMs * Math.pow(2, attempt));
+
     const timer = setTimeout(() => {
       this.reconnectTimers.delete(url);
       this.connectRelay(url);
-    }, this.reconnectMs);
+    }, delay);
     this.reconnectTimers.set(url, timer);
   }
 
@@ -380,6 +385,15 @@ export class MeshNode {
         }
       }
       prevOnClose?.();
+      // If we just lost our last direct WebRTC peer, wake any hibernating HTTP relay
+      // so signaling & fallback sync resume seamlessly!
+      if (link.kind === "webrtc" && this.countWebRTCPeers() === 0) {
+        for (const other of this.links.values()) {
+          if (other instanceof HttpRelayLink && other.isOpen()) {
+            other.wake();
+          }
+        }
+      }
       this.emitStatus();
     });
 
@@ -691,6 +705,7 @@ export class MeshNode {
 
   private async initiateNegentropy(link: PeerLink, topic: string): Promise<void> {
     if (!link.isOpen()) return;
+    if (link instanceof HttpRelayLink && link.shouldOffloadToWebRTC()) return;
     const sessionKey = `${link.id}:${topic}:out`;
     if (this.activeNegSessions.has(sessionKey)) return;
 
@@ -740,6 +755,13 @@ export class MeshNode {
         link.remotePeerId = frame.peerId;
         if (frame.windowFloor !== undefined) {
           link.remoteWindowFloor = frame.windowFloor;
+        }
+        // Reset relay reconnect backoff once Hello succeeds
+        for (const [url, l] of this.relayLinks.entries()) {
+          if (l === link) {
+            this.relayRetryCounts.delete(url);
+            break;
+          }
         }
 
         // Deterministic duplicate WebRTC link pruning (keeps smaller link.id on both sides!)

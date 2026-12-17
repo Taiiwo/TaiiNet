@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import {
   Activity,
   ArrowRight,
@@ -54,16 +55,50 @@ import {
   type TaiiNetStats,
   verifyInviteToken,
 } from "taiinet";
-import { AppSettingsModal } from "@/components/AppSettingsModal";
-import { ArchitecturePanel } from "@/components/ArchitecturePanel";
 import { AvatarBadge, PostAttachmentItem } from "@/components/BlobMedia";
-import { BrowseServersPanel } from "@/components/BrowseServersPanel";
-import { GlobalStagesPanel } from "@/components/GlobalStagesPanel";
-import { HostingPanel } from "@/components/HostingPanel";
-import { MessagesPanel } from "@/components/MessagesPanel";
-import { ServerWorkspace } from "@/components/ServerWorkspace";
-import { SkillsPanel } from "@/components/SkillsPanel";
-import { SocialImportModal } from "@/components/SocialImportModal";
+
+const LazyPanelFallback = () => (
+  <div className="flex h-40 items-center justify-center font-mono text-xs text-zinc-500">
+    Loading module…
+  </div>
+);
+
+const AppSettingsModal = dynamic(
+  () => import("@/components/AppSettingsModal").then((m) => m.AppSettingsModal),
+  { ssr: false },
+);
+const ArchitecturePanel = dynamic(
+  () => import("@/components/ArchitecturePanel").then((m) => m.ArchitecturePanel),
+  { ssr: false, loading: LazyPanelFallback },
+);
+const BrowseServersPanel = dynamic(
+  () => import("@/components/BrowseServersPanel").then((m) => m.BrowseServersPanel),
+  { ssr: false, loading: LazyPanelFallback },
+);
+const GlobalStagesPanel = dynamic(
+  () => import("@/components/GlobalStagesPanel").then((m) => m.GlobalStagesPanel),
+  { ssr: false, loading: LazyPanelFallback },
+);
+const HostingPanel = dynamic(
+  () => import("@/components/HostingPanel").then((m) => m.HostingPanel),
+  { ssr: false, loading: LazyPanelFallback },
+);
+const MessagesPanel = dynamic(
+  () => import("@/components/MessagesPanel").then((m) => m.MessagesPanel),
+  { ssr: false, loading: LazyPanelFallback },
+);
+const ServerWorkspace = dynamic(
+  () => import("@/components/ServerWorkspace").then((m) => m.ServerWorkspace),
+  { ssr: false, loading: LazyPanelFallback },
+);
+const SkillsPanel = dynamic(
+  () => import("@/components/SkillsPanel").then((m) => m.SkillsPanel),
+  { ssr: false, loading: LazyPanelFallback },
+);
+const SocialImportModal = dynamic(
+  () => import("@/components/SocialImportModal").then((m) => m.SocialImportModal),
+  { ssr: false },
+);
 import { compressAvatarFile, extractPastedFiles } from "@/lib/media";
 import {
   type AppPreferences,

@@ -15,6 +15,8 @@ export interface RollingStoreStats {
   windowFloor: number;
   blobBytes: number;
   maxBlobBytes: number;
+  degraded?: boolean;
+  degradedReason?: string;
 }
 
 export interface BlobBackend {
@@ -23,11 +25,15 @@ export interface BlobBackend {
   putChunk(hash: string, data: Uint8Array): Promise<boolean>;
   getChunk(hash: string): Promise<Uint8Array | null>;
   getBlobBytes(): Promise<number>;
+  isDegraded?(): boolean;
+  getDegradedReason?(): string | null;
 }
 
 export interface VercelBackendStore {
   readonly backend: "upstash" | "memory";
   readonly maxEvents: number;
+  isDegraded?(): boolean;
+  getDegradedReason?(): string | null;
 
   putEvents(events: readonly TaiiEvent[]): Promise<{ inserted: number; windowFloor: number }>;
   getEventsByIds(ids: readonly string[]): Promise<TaiiEvent[]>;

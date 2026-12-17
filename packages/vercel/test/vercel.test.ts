@@ -3,13 +3,23 @@ import {
   createEvent,
   defineCollection,
   defineSchema,
+  FrameType,
   generateIdentity,
   makeEntityId,
   splitBlobIntoChunks,
 } from "@taiinet/core";
+import { HttpRelayLink } from "../../mesh/src/index.ts";
 import { MemoryAdapter } from "@taiinet/storage";
 import { createTaiiNet } from "../../taiinet/src/index.ts";
-import { MemoryVercelStore, VercelTaiiNetRouter } from "../src/index.ts";
+import {
+  MemoryBlobBackend,
+  MemoryVercelStore,
+  ResilientBlobBackend,
+  ResilientVercelStore,
+  type BlobBackend,
+  type VercelBackendStore,
+  VercelTaiiNetRouter,
+} from "../src/index.ts";
 
 describe("packages/vercel rolling-window adapter & HTTP transport", () => {
   test("Rolling window evicts oldest events, advances windowFloor, and avoids re-upload storms on Negentropy sync", async () => {
@@ -184,6 +194,259 @@ describe("packages/vercel rolling-window adapter & HTTP transport", () => {
     } finally {
       await c1.close();
       await c2.close();
+      srv.stop(true);
+    }
+  });
+
+  test("ResilientVercelStore circuit breaker degrades gracefully on Upstash 429 quota exhaustion and self-heals after cooldown", async () => {
+    let clock = 10_000;
+    let primaryHealthy = false;
+    let primaryCalls = 0;
+    const innerPrimary = new MemoryVercelStore(100);
+
+    const flakyUpstash: VercelBackendStore = {
+      backend: "upstash",
+      maxEvents: 100,
+      putEvents: async (events) => {
+        primaryCalls++;
+        if (!primaryHealthy) throw new Error("Upstash HTTP 429: ERR max daily request limit exceeded");
+        return innerPrimary.putEvents(events);
+      },
+      getEventsByIds: async (ids) => {
+        primaryCalls++;
+        if (!primaryHealthy) throw new Error("Upstash HTTP 429: quota exceeded");
+        return innerPrimary.getEventsByIds(ids);
+      },
+      getTopicNegentropyItems: async (topic, sinceTs) => {
+        primaryCalls++;
+        if (!primaryHealthy) throw new Error("Upstash HTTP 429: quota exceeded");
+        return innerPrimary.getTopicNegentropyItems(topic, sinceTs);
+      },
+      getRecentTopicEvents: async (topics, sinceTs, limit) => {
+        primaryCalls++;
+        if (!primaryHealthy) throw new Error("Upstash HTTP 429: quota exceeded");
+        return innerPrimary.getRecentTopicEvents(topics, sinceTs, limit);
+      },
+      getWindowFloor: async () => {
+        primaryCalls++;
+        if (!primaryHealthy) throw new Error("Upstash HTTP 429: quota exceeded");
+        return innerPrimary.getWindowFloor();
+      },
+      countEvents: async () => {
+        primaryCalls++;
+        if (!primaryHealthy) throw new Error("Upstash HTTP 429: quota exceeded");
+        return innerPrimary.countEvents();
+      },
+      subscribePeer: async (peerId, topics) => {
+        primaryCalls++;
+        if (!primaryHealthy) throw new Error("Upstash HTTP 429: quota exceeded");
+        return innerPrimary.subscribePeer(peerId, topics);
+      },
+      unsubscribePeer: async (peerId, topics) => {
+        primaryCalls++;
+        if (!primaryHealthy) throw new Error("Upstash HTTP 429: quota exceeded");
+        return innerPrimary.unsubscribePeer(peerId, topics);
+      },
+      getPeerLists: async (peerId, topics) => {
+        primaryCalls++;
+        if (!primaryHealthy) throw new Error("Upstash HTTP 429: quota exceeded");
+        return innerPrimary.getPeerLists(peerId, topics);
+      },
+      pushSignal: async (signal) => {
+        primaryCalls++;
+        if (!primaryHealthy) throw new Error("Upstash HTTP 429: quota exceeded");
+        return innerPrimary.pushSignal(signal);
+      },
+      drainSignals: async (peerId) => {
+        primaryCalls++;
+        if (!primaryHealthy) throw new Error("Upstash HTTP 429: quota exceeded");
+        return innerPrimary.drainSignals(peerId);
+      },
+    };
+
+    const resilient = new ResilientVercelStore(
+      flakyUpstash,
+      new MemoryVercelStore(100),
+      {
+        cooldownMs: 1_000,
+        quotaCooldownMs: 5_000,
+        now: () => clock,
+      },
+    );
+    const router = new VercelTaiiNetRouter({ store: resilient });
+
+    const alice = generateIdentity();
+    const ev = createEvent(alice, {
+      collection: "posts",
+      kind: "put",
+      entityId: makeEntityId(alice.pubkey, "quota-test"),
+      indexes: ["idx:posts:*"],
+      payload: { text: "Survives Upstash 429!" },
+    });
+
+    // First write hits 429 -> trips circuit breaker, STILL returns 200 OK via memory fallback!
+    const putRes = await router.handle(
+      new Request("http://localhost/api/taiinet/events", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ events: [ev] }),
+      }),
+      ["events"],
+    );
+    expect(putRes.status).toBe(200);
+    expect(primaryCalls).toBe(1);
+    expect(resilient.isDegraded()).toBe(true);
+
+    // Subsequent calls during 5s quota cooldown bypass primary completely (0 extra calls!)
+    const healthRes = await router.handle(
+      new Request("http://localhost/api/taiinet/health"),
+      ["health"],
+    );
+    expect(healthRes.status).toBe(200);
+    const health = (await healthRes.json()) as any;
+    expect(health.backend).toBe("memory");
+    expect(health.degraded).toBe(true);
+    expect(health.storedEvents).toBe(1);
+    expect(primaryCalls).toBe(1);
+
+    // Fetch event back from memory fallback seamlessly
+    const fetchRes = await router.handle(
+      new Request("http://localhost/api/taiinet/fetch", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ids: [ev.id] }),
+      }),
+      ["fetch"],
+    );
+    const fetched = (await fetchRes.json()) as { events: any[] };
+    expect(fetched.events.length).toBe(1);
+    expect(primaryCalls).toBe(1);
+
+    // Advance past quota cooldown and bring primary back online -> auto self-heals!
+    clock += 6_000;
+    primaryHealthy = true;
+    const recoveredStats = await router.getStats(true);
+    expect(recoveredStats.backend).toBe("upstash");
+    expect(recoveredStats.degraded).toBe(false);
+    expect(primaryCalls).toBeGreaterThan(1);
+  });
+
+  test("ResilientBlobBackend falls back to MemoryBlobBackend when Vercel Blob hits quota/403", async () => {
+    const failingBlob: BlobBackend = {
+      kind: "vercel-blob",
+      maxBlobBytes: 1024 * 1024,
+      putChunk: async () => {
+        throw new Error("403 storage limit exceeded");
+      },
+      getChunk: async () => {
+        throw new Error("403 storage limit exceeded");
+      },
+      getBlobBytes: async () => {
+        throw new Error("403 storage limit exceeded");
+      },
+    };
+
+    const resilientBlob = new ResilientBlobBackend(
+      failingBlob,
+      new MemoryBlobBackend(1024 * 1024),
+    );
+    const router = new VercelTaiiNetRouter({ blobStore: resilientBlob });
+
+    const data = new TextEncoder().encode("Fallback blob payload!");
+    const { chunks } = splitBlobIntoChunks(data, {
+      name: "fallback.txt",
+      mimeType: "text/plain",
+    });
+    const chunk = chunks[0]!;
+
+    const putRes = await router.handle(
+      new Request(`http://localhost/api/taiinet/blobs/${chunk.hash}`, {
+        method: "PUT",
+        body: chunk.data.buffer.slice(
+          chunk.data.byteOffset,
+          chunk.data.byteOffset + chunk.data.byteLength,
+        ) as ArrayBuffer,
+      }),
+      ["blobs", chunk.hash],
+    );
+    expect(putRes.status).toBe(200);
+    expect(resilientBlob.isDegraded()).toBe(true);
+
+    const getRes = await router.handle(
+      new Request(`http://localhost/api/taiinet/blobs/${chunk.hash}`),
+      ["blobs", chunk.hash],
+    );
+    expect(getRes.status).toBe(200);
+    expect(new TextDecoder().decode(new Uint8Array(await getRes.arrayBuffer()))).toBe(
+      "Fallback blob payload!",
+    );
+  });
+
+  test("HttpRelayLink micro-batches subscriptions, hibernates polling at 0 calls/min over WebRTC, and wakes on disconnect", async () => {
+    const counts = { hello: 0, subscribe: 0, poll: 0, events: 0 };
+    const router = new VercelTaiiNetRouter();
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        const segs = url.pathname
+          .replace(/^\/api\/taiinet\/?/, "")
+          .split("/")
+          .filter(Boolean);
+        const route = segs[0] ?? "";
+        if (route in counts) {
+          counts[route as keyof typeof counts]++;
+        }
+        return router.handle(req, segs);
+      },
+    });
+
+    let webrtcPeers = 0;
+    const link = new HttpRelayLink(`http://127.0.0.1:${srv.port}/api/taiinet`, {
+      localPeerId: "peer-hibernation-test",
+      getWebRTCPeerCount: () => webrtcPeers,
+      hasPendingWebRTC: () => false,
+    });
+
+    try {
+      // Send Hello + 5 rapid separate Subscribe frames (like React mounting 5 collections)
+      link.send({
+        type: FrameType.Hello,
+        peerId: "peer-hibernation-test",
+        pubkey: "a".repeat(64),
+        role: "client",
+        version: 1,
+      });
+      for (const topic of ["idx:posts:*", "idx:profiles:*", "idx:spaces:*", "idx:channels:*", "idx:roles:*"]) {
+        link.send({ type: FrameType.Subscribe, topics: [topic] });
+      }
+
+      // Wait for Hello + 40ms subscribe batch flush + initial poll
+      await new Promise((r) => setTimeout(r, 420));
+      expect(counts.hello).toBe(1);
+      // All 5 topics coalesced into a single POST /subscribe!
+      expect(counts.subscribe).toBe(1);
+      expect(counts.poll).toBeGreaterThanOrEqual(1);
+
+      // Now simulate WebRTC peer connecting!
+      webrtcPeers = 1;
+      // Wait for any in-flight poll timer to notice webrtcPeers >= 1 and hibernate
+      await new Promise((r) => setTimeout(r, 1400));
+      expect(link.isHibernating()).toBe(true);
+      const pollsAfterHibernate = counts.poll;
+
+      // Stay connected over WebRTC for 1.6s -> ZERO additional /poll calls!
+      await new Promise((r) => setTimeout(r, 1600));
+      expect(counts.poll).toBe(pollsAfterHibernate);
+
+      // Now simulate losing all WebRTC peers -> wake() resumes HTTP polling!
+      webrtcPeers = 0;
+      link.wake(50);
+      await new Promise((r) => setTimeout(r, 250));
+      expect(link.isHibernating()).toBe(false);
+      expect(counts.poll).toBeGreaterThan(pollsAfterHibernate);
+    } finally {
+      link.close();
       srv.stop(true);
     }
   });

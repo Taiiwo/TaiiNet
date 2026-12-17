@@ -34,14 +34,23 @@ export interface HttpRelayMeta {
   windowFloor?: number;
   maxEvents?: number;
   storedEvents?: number;
+  degraded?: boolean;
+  hibernating?: boolean;
 }
 
 /**
  * Serverless-compatible HTTP PeerLink for Vercel / Cloudflare / edge deployments.
  * Bootstraps WebRTC signaling & peer discovery over HTTP, runs stateless Negentropy
  * sync against rolling-window Upstash/KV caches, and transfers content-addressed blobs
- * via `/blobs/<hash>` — adapting its poll cadence (fast during WebRTC handshake,
- * slow once direct WebRTC peers are established).
+ * via `/blobs/<hash>`.
+ *
+ * Vercel Free-Tier hardening:
+ * - Micro-batches Subscribe and Event bursts (40ms window) to cut function invocations.
+ * - WebRTC-first hibernation: stops `/poll` completely (0 calls/min) once direct
+ *   WebRTC peers are connected and no handshakes are pending; wakes automatically if
+ *   all WebRTC peers drop.
+ * - Pauses polling while the browser tab is hidden (`visibilitychange`).
+ * - Exponential backoff on HTTP 429/5xx quota errors so traffic spikes never loop.
  */
 export class HttpRelayLink implements PeerLink {
   readonly id: string;
@@ -59,10 +68,20 @@ export class HttpRelayLink implements PeerLink {
   private readonly hasPendingWebRTC: () => boolean;
   private localPeerId = "";
   private helloComplete = false;
+  private helloPromise: Promise<boolean> | null = null;
+  private resolveHello: ((ok: boolean) => void) | null = null;
   private open = true;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private lastPollReceivedAt = 0;
+  private idlePolls = 0;
+  private consecutiveErrors = 0;
+  private hibernating = false;
   private readonly ownTopics = new Set<string>();
+  private readonly pendingSubscribeTopics = new Set<string>();
+  private subscribeFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly pendingEvents: TaiiEvent[] = [];
+  private eventFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private visibilityListener: (() => void) | null = null;
   private frameCb: ((frame: WireFrame, byteLength: number) => void) | null = null;
   private closeCb: (() => void) | null = null;
 
@@ -79,10 +98,66 @@ export class HttpRelayLink implements PeerLink {
     this.localPeerId = opts?.localPeerId ?? "";
     this.getWebRTCPeerCount = opts?.getWebRTCPeerCount ?? (() => 0);
     this.hasPendingWebRTC = opts?.hasPendingWebRTC ?? (() => false);
+
+    this.helloPromise = new Promise<boolean>((resolve) => {
+      this.resolveHello = resolve;
+    });
+
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      this.visibilityListener = () => {
+        if (!this.open) return;
+        if (document.visibilityState === "visible") {
+          if (this.getWebRTCPeerCount() === 0 || this.hasPendingWebRTC()) {
+            this.wake();
+          }
+        } else {
+          this.pausePolling();
+        }
+      };
+      document.addEventListener("visibilitychange", this.visibilityListener);
+    }
   }
 
   isOpen(): boolean {
     return this.open;
+  }
+
+  isHibernating(): boolean {
+    return this.hibernating;
+  }
+
+  /**
+   * True when the serverless relay has no durable backing store (or is quota-degraded)
+   * AND direct WebRTC peers are already active — so pushing events/blobs/Negentropy to
+   * ephemeral Lambda memory would waste function invocations for zero durability benefit.
+   */
+  shouldOffloadToWebRTC(): boolean {
+    const ephemeralBackend =
+      this.meta.backend === "memory" || this.meta.degraded === true;
+    return ephemeralBackend && this.getWebRTCPeerCount() >= 1;
+  }
+
+  /** Wakes polling immediately (e.g., when all WebRTC peers disconnect or tab returns). */
+  wake(delayMs = 200): void {
+    if (!this.open || !this.helloComplete) return;
+    if (this.isPageHidden()) return;
+    this.hibernating = false;
+    this.meta.hibernating = false;
+    this.idlePolls = 0;
+    this.schedulePoll(delayMs);
+  }
+
+  private pausePolling(): void {
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+    this.hibernating = true;
+    this.meta.hibernating = true;
+  }
+
+  private isPageHidden(): boolean {
+    return typeof document !== "undefined" && document.visibilityState === "hidden";
   }
 
   onFrame(cb: (frame: WireFrame, byteLength: number) => void): void {
@@ -114,12 +189,78 @@ export class HttpRelayLink implements PeerLink {
         headers: { "content-type": "application/json" },
         body: raw,
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        if (res.status === 429 || res.status >= 500) {
+          this.consecutiveErrors = Math.min(this.consecutiveErrors + 1, 8);
+          this.meta.degraded = true;
+        }
+        return null;
+      }
+      this.consecutiveErrors = 0;
       const text = await res.text();
       this.bytesReceived += text.length;
       return text ? (JSON.parse(text) as T) : null;
     } catch {
+      this.consecutiveErrors = Math.min(this.consecutiveErrors + 1, 8);
       return null;
+    }
+  }
+
+  private queueSubscribe(topics: readonly string[]): void {
+    for (const t of topics) {
+      this.ownTopics.add(t);
+      this.pendingSubscribeTopics.add(t);
+    }
+    if (!this.helloComplete || !this.localPeerId) return;
+    if (this.subscribeFlushTimer) return;
+    this.subscribeFlushTimer = setTimeout(() => {
+      this.subscribeFlushTimer = null;
+      void this.flushPendingSubscribes();
+    }, 40);
+  }
+
+  private async flushPendingSubscribes(): Promise<void> {
+    if (!this.open || !this.helloComplete || !this.localPeerId) return;
+    if (this.pendingSubscribeTopics.size === 0) return;
+    const topics = Array.from(this.pendingSubscribeTopics);
+    this.pendingSubscribeTopics.clear();
+    await this.sendSubscribeToServer(topics);
+  }
+
+  private queueEvents(events: readonly TaiiEvent[]): void {
+    if (events.length === 0) return;
+    if (this.shouldOffloadToWebRTC()) return;
+    for (const ev of events) {
+      this.pendingEvents.push(ev);
+    }
+    if (this.pendingEvents.length >= 50) {
+      if (this.eventFlushTimer) {
+        clearTimeout(this.eventFlushTimer);
+        this.eventFlushTimer = null;
+      }
+      void this.flushPendingEvents();
+      return;
+    }
+    if (this.eventFlushTimer) return;
+    this.eventFlushTimer = setTimeout(() => {
+      this.eventFlushTimer = null;
+      void this.flushPendingEvents();
+    }, 40);
+  }
+
+  private async flushPendingEvents(): Promise<void> {
+    if (!this.open || this.pendingEvents.length === 0) return;
+    if (this.shouldOffloadToWebRTC()) {
+      this.pendingEvents.length = 0;
+      return;
+    }
+    const batch = this.pendingEvents.splice(0, 100);
+    await this.postJson("/events", {
+      peerId: this.localPeerId,
+      events: batch,
+    });
+    if (this.pendingEvents.length > 0 && this.open) {
+      void this.flushPendingEvents();
     }
   }
 
@@ -152,6 +293,7 @@ export class HttpRelayLink implements PeerLink {
           windowFloor?: number;
           maxEvents?: number;
           storedEvents?: number;
+          degraded?: boolean;
         }>("/hello", {
           peerId: frame.peerId,
           pubkey: frame.pubkey,
@@ -159,6 +301,8 @@ export class HttpRelayLink implements PeerLink {
           version: 1,
         });
         if (!res) {
+          this.resolveHello?.(false);
+          this.resolveHello = null;
           this.close();
           return;
         }
@@ -171,7 +315,11 @@ export class HttpRelayLink implements PeerLink {
           windowFloor: res.windowFloor,
           maxEvents: res.maxEvents,
           storedEvents: res.storedEvents,
+          degraded: res.degraded ?? false,
+          hibernating: false,
         };
+        this.resolveHello?.(true);
+        this.resolveHello = null;
         this.emit({
           type: FrameType.Hello,
           peerId: res.peerId,
@@ -180,24 +328,33 @@ export class HttpRelayLink implements PeerLink {
           version: 1,
           windowFloor: res.windowFloor,
         });
-        // Flush any topics subscribed before Hello finished
+        // Coalesce any topics subscribed during mount into ONE `/subscribe` request
         if (this.ownTopics.size > 0) {
-          await this.sendSubscribeToServer(Array.from(this.ownTopics));
+          for (const t of this.ownTopics) this.pendingSubscribeTopics.add(t);
+          this.queueSubscribe([]);
         }
-        this.schedulePoll(250);
+        // Only start polling if we don't already have direct WebRTC peers
+        if (this.getWebRTCPeerCount() >= 1 && !this.hasPendingWebRTC()) {
+          this.pausePolling();
+        } else if (!this.isPageHidden()) {
+          this.schedulePoll(250);
+        } else {
+          this.pausePolling();
+        }
         break;
       }
 
       case FrameType.Subscribe: {
-        for (const t of frame.topics) this.ownTopics.add(t);
-        if (!this.helloComplete || !this.localPeerId) return;
-        await this.sendSubscribeToServer(frame.topics);
+        this.queueSubscribe(frame.topics);
         break;
       }
 
       case FrameType.Unsubscribe: {
-        for (const t of frame.topics) this.ownTopics.delete(t);
-        if (!this.localPeerId) return;
+        for (const t of frame.topics) {
+          this.ownTopics.delete(t);
+          this.pendingSubscribeTopics.delete(t);
+        }
+        if (!this.localPeerId || !this.helloComplete) return;
         await this.postJson("/unsubscribe", {
           peerId: this.localPeerId,
           topics: frame.topics,
@@ -213,6 +370,9 @@ export class HttpRelayLink implements PeerLink {
           signal: frame.signal,
         });
         // Poll quickly while a WebRTC handshake is actively exchanging SDP/ICE
+        this.hibernating = false;
+        this.meta.hibernating = false;
+        this.idlePolls = 0;
         this.schedulePoll(300);
         break;
       }
@@ -225,30 +385,34 @@ export class HttpRelayLink implements PeerLink {
             topic: frame.topic,
             signal: { __taiinetEphemeral: true, frame },
           });
+          this.hibernating = false;
+          this.meta.hibernating = false;
+          this.idlePolls = 0;
           this.schedulePoll(300);
         }
         break;
       }
 
       case FrameType.Event: {
-        await this.postJson("/events", {
-          peerId: this.localPeerId,
-          events: [frame.event],
-        });
+        this.queueEvents([frame.event]);
         break;
       }
 
       case FrameType.EventsBatch: {
-        if (frame.events.length === 0) return;
-        await this.postJson("/events", {
-          peerId: this.localPeerId,
-          events: frame.events,
-        });
+        this.queueEvents(frame.events);
         break;
       }
 
       case FrameType.NegOpen:
       case FrameType.NegMsg: {
+        if (!this.helloComplete && this.helloPromise) {
+          const ok = await this.helloPromise;
+          if (!ok || !this.open) return;
+        }
+        if (this.shouldOffloadToWebRTC()) {
+          this.emit({ type: FrameType.NegClose, topic: frame.topic });
+          return;
+        }
         const res = await this.postJson<{
           nextMessage: string | null;
           needIds?: string[];
@@ -325,6 +489,7 @@ export class HttpRelayLink implements PeerLink {
       }
 
       case FrameType.BlobChunk: {
+        if (this.shouldOffloadToWebRTC()) return;
         this.bytesSent += frame.data.byteLength;
         try {
           await fetch(`${this.baseUrl}/blobs/${encodeURIComponent(frame.hash)}`, {
@@ -350,12 +515,27 @@ export class HttpRelayLink implements PeerLink {
     if (!this.open) return;
     if (this.pollTimer) clearTimeout(this.pollTimer);
     this.pollTimer = setTimeout(() => {
+      this.pollTimer = null;
       void this.runPoll();
     }, delayMs);
   }
 
   private async runPoll(): Promise<void> {
     if (!this.open || !this.localPeerId) return;
+
+    // 1. Pause polling while the browser tab is hidden
+    if (this.isPageHidden()) {
+      this.pausePolling();
+      return;
+    }
+
+    // 2. WebRTC-first hibernation: once direct WebRTC peers are connected and no
+    //    handshakes are in-flight, drop HTTP polling to 0 calls/min!
+    if (this.getWebRTCPeerCount() >= 1 && !this.hasPendingWebRTC()) {
+      this.pausePolling();
+      return;
+    }
+
     const topics = Array.from(this.ownTopics);
     const params = new URLSearchParams({
       peerId: this.localPeerId,
@@ -366,9 +546,11 @@ export class HttpRelayLink implements PeerLink {
     }
 
     let gotSignals = false;
+    let gotActivity = false;
     try {
       const res = await fetch(`${this.baseUrl}/poll?${params.toString()}`);
       if (res.ok) {
+        this.consecutiveErrors = 0;
         const data = (await res.json()) as {
           signals?: { from: string; to: string; topic: string; signal: unknown }[];
           peerLists?: Record<string, string[]>;
@@ -376,6 +558,7 @@ export class HttpRelayLink implements PeerLink {
           serverTime?: number;
           windowFloor?: number;
           storedEvents?: number;
+          degraded?: boolean;
         };
         if (data.serverTime) {
           this.lastPollReceivedAt = Math.max(
@@ -390,8 +573,12 @@ export class HttpRelayLink implements PeerLink {
         if (data.storedEvents !== undefined) {
           this.meta.storedEvents = data.storedEvents;
         }
+        if (data.degraded !== undefined) {
+          this.meta.degraded = data.degraded;
+        }
         if (data.signals && data.signals.length > 0) {
           gotSignals = true;
+          gotActivity = true;
           for (const sig of data.signals) {
             const maybeEph = sig.signal as
               | { __taiinetEphemeral?: boolean; frame?: WireFrame }
@@ -413,39 +600,92 @@ export class HttpRelayLink implements PeerLink {
         if (data.peerLists) {
           for (const [topic, peers] of Object.entries(data.peerLists)) {
             if (peers.length > 0) {
+              gotActivity = true;
               this.emit({ type: FrameType.PeerList, topic, peers });
             }
           }
         }
-        if (data.events) {
+        if (data.events && data.events.length > 0) {
+          gotActivity = true;
           for (const ev of data.events) {
             this.emit({ type: FrameType.Event, event: ev });
           }
         }
+      } else if (res.status === 429 || res.status >= 500) {
+        this.consecutiveErrors = Math.min(this.consecutiveErrors + 1, 8);
+        this.meta.degraded = true;
       }
     } catch {
-      // network blip; retry next poll
+      this.consecutiveErrors = Math.min(this.consecutiveErrors + 1, 8);
     }
 
-    // Adaptive polling:
-    // - 350ms while actively exchanging WebRTC SDP/ICE signals
-    // - 1200ms while waiting to discover first WebRTC peers
-    // - 6000ms once direct WebRTC peers are established (saves Vercel/Upstash free-tier budget)
+    // Re-check hibernation right after the poll (e.g., if a WebRTC link opened during fetch)
+    if (this.isPageHidden() || (this.getWebRTCPeerCount() >= 1 && !this.hasPendingWebRTC())) {
+      this.pausePolling();
+      return;
+    }
+
+    // Exponential backoff on HTTP 429/5xx or network outages (5s -> 10s -> 20s -> ... -> 300s)
+    if (this.consecutiveErrors > 0) {
+      const backoff = Math.min(
+        300_000,
+        5_000 * Math.pow(2, this.consecutiveErrors - 1),
+      );
+      this.schedulePoll(backoff);
+      return;
+    }
+
+    if (gotSignals || this.hasPendingWebRTC()) {
+      this.idlePolls = 0;
+      this.schedulePoll(350);
+      return;
+    }
+
+    if (gotActivity) {
+      this.idlePolls = 0;
+      this.schedulePoll(1200);
+      return;
+    }
+
+    // Progressive idle backoff when alone on relay fallback (1.2s -> 2.5s -> 5s -> 10s -> 15s)
+    this.idlePolls++;
     const nextDelay =
-      gotSignals || this.hasPendingWebRTC()
-        ? 350
-        : this.getWebRTCPeerCount() > 0
-          ? 6000
-          : 1200;
+      this.idlePolls <= 3
+        ? 1200
+        : this.idlePolls <= 6
+          ? 2500
+          : this.idlePolls <= 10
+            ? 5000
+            : this.idlePolls <= 15
+              ? 10000
+              : 15000;
     this.schedulePoll(nextDelay);
   }
 
   close(): void {
     if (!this.open) return;
     this.open = false;
+    this.resolveHello?.(false);
+    this.resolveHello = null;
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.subscribeFlushTimer) {
+      clearTimeout(this.subscribeFlushTimer);
+      this.subscribeFlushTimer = null;
+    }
+    if (this.eventFlushTimer) {
+      clearTimeout(this.eventFlushTimer);
+      this.eventFlushTimer = null;
+    }
+    if (
+      this.visibilityListener &&
+      typeof document !== "undefined" &&
+      typeof document.removeEventListener === "function"
+    ) {
+      document.removeEventListener("visibilitychange", this.visibilityListener);
+      this.visibilityListener = null;
     }
     this.closeCb?.();
   }
