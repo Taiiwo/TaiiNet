@@ -268,6 +268,10 @@ export interface ThreadTreeProps<T extends CoreMessageItem> {
   onDelete?: (item: T) => void;
   /** Optional custom testid for reply nodes (defaults to "reply-card") */
   nodeTestId?: string;
+  /** Max sibling replies shown before showing a "Load more" button (0 = unlimited) */
+  pageSize?: number;
+  /** Optional recursive sibling comparator (e.g. sort by likes or newest first) */
+  sortNodes?: (a: ThreadTreeNode<T>, b: ThreadTreeNode<T>) => number;
 }
 
 /**
@@ -292,12 +296,23 @@ export function ThreadTree<T extends CoreMessageItem>({
   canDelete,
   onDelete,
   nodeTestId = "reply-card",
+  pageSize = 0,
+  sortNodes,
 }: ThreadTreeProps<T>) {
+  const [visibleLimit, setVisibleLimit] = useState<number>(
+    pageSize > 0 ? pageSize : Number.MAX_SAFE_INTEGER,
+  );
+
   if (nodes.length === 0) return null;
+
+  const orderedNodes = sortNodes ? [...nodes].sort(sortNodes) : nodes;
+  const shownNodes =
+    pageSize > 0 ? orderedNodes.slice(0, visibleLimit) : orderedNodes;
+  const remainingCount = orderedNodes.length - shownNodes.length;
 
   return (
     <div className="space-y-2">
-      {nodes.map((node) => {
+      {shownNodes.map((node) => {
         const { item, isTombstone, children } = node;
         const isReplyingHere = activeReplyTargetId === item.entityId;
         const showDelete =
@@ -469,12 +484,28 @@ export function ThreadTree<T extends CoreMessageItem>({
                   canDelete={canDelete}
                   onDelete={onDelete}
                   nodeTestId={nodeTestId}
+                  pageSize={pageSize > 0 ? Math.max(3, Math.floor(pageSize * 0.6)) : 0}
+                  sortNodes={sortNodes}
                 />
               </div>
             )}
           </div>
         );
       })}
+
+      {remainingCount > 0 && (
+        <button
+          type="button"
+          data-testid="btn-load-more-replies"
+          onClick={(e) => {
+            e.stopPropagation();
+            setVisibleLimit((prev) => prev + (pageSize > 0 ? pageSize : 5));
+          }}
+          className="ml-3.5 inline-flex items-center gap-1.5 border border-zinc-800 bg-[#09090b] px-3 py-1.5 font-mono text-[10px] text-emerald-400 hover:border-zinc-600 hover:text-emerald-300 transition"
+        >
+          Load more replies ({remainingCount} remaining)
+        </button>
+      )}
     </div>
   );
 }

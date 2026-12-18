@@ -1,10 +1,8 @@
 "use client";
 
-import React, { useState } from "react";
+import React from "react";
 import {
   ArrowRight,
-  Check,
-  Copy,
   Cpu,
   EyeOff,
   GitBranch,
@@ -17,6 +15,7 @@ import {
   Terminal,
 } from "lucide-react";
 import type { TaiiNetStats } from "taiinet";
+import { CodeBlock } from "@/components/CodeBlock";
 import { formatBytes } from "@/lib/schema";
 
 interface ArchitecturePanelProps {
@@ -24,6 +23,7 @@ interface ArchitecturePanelProps {
   onGoToFeed: () => void;
   onGoToHosting: () => void;
   onGoToSkills: () => void;
+  onGoToDocs?: () => void;
 }
 
 const SDK_SNIPPET = `import { defineSchema, defineCollection, createTaiiNet } from "taiinet";
@@ -53,15 +53,8 @@ export function ArchitecturePanel({
   onGoToFeed,
   onGoToHosting,
   onGoToSkills,
+  onGoToDocs,
 }: ArchitecturePanelProps) {
-  const [copiedCode, setCopiedCode] = useState(false);
-
-  const handleCopyCode = async () => {
-    await navigator.clipboard?.writeText(SDK_SNIPPET).catch(() => {});
-    setCopiedCode(true);
-    setTimeout(() => setCopiedCode(false), 1800);
-  };
-
   return (
     <div data-testid="architecture-panel" className="space-y-8 pb-12">
       {/* Hero Manifesto Header */}
@@ -311,32 +304,29 @@ export function ArchitecturePanel({
         </div>
       </section>
 
-      {/* Drop-In SDK Code Block */}
-      <section className="border border-zinc-800 bg-[#0e0e11] overflow-hidden">
-        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3">
+      {/* Drop-In SDK Code Block (Syntax Highlighted!) */}
+      <section className="space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 font-mono text-xs text-zinc-300">
             <Network className="h-3.5 w-3.5 text-emerald-400" />
             Drop-In Database Replacement · TypeScript SDK
           </div>
-          <button
-            type="button"
-            onClick={handleCopyCode}
-            className="inline-flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-mono text-[11px] text-zinc-300 hover:border-zinc-500"
-          >
-            {copiedCode ? (
-              <>
-                <Check className="h-3 w-3 text-emerald-400" /> Copied
-              </>
-            ) : (
-              <>
-                <Copy className="h-3 w-3" /> Copy Snippet
-              </>
-            )}
-          </button>
+          {onGoToDocs && (
+            <button
+              type="button"
+              onClick={onGoToDocs}
+              className="inline-flex items-center gap-1 font-mono text-[11px] text-emerald-400 hover:underline"
+            >
+              Read Full Developer Docs <ArrowRight className="h-3 w-3" />
+            </button>
+          )}
         </div>
-        <pre className="p-5 text-xs font-mono text-zinc-300 overflow-x-auto leading-relaxed bg-zinc-950">
-          {SDK_SNIPPET}
-        </pre>
+        <CodeBlock
+          code={SDK_SNIPPET}
+          language="typescript"
+          filename="src/lib/db.ts"
+          testId="architecture-sdk-code"
+        />
       </section>
 
       {/* Bottom CTA */}

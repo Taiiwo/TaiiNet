@@ -202,17 +202,22 @@ test("P1-E1: Fresh user flow — 2 tabs, profiles, post with #taiinet, reply, li
     await expect(alicePostCard.getByTestId("reply-count")).toHaveText("1");
     await expect(alicePostCard.getByTestId("expanded-thread")).toHaveCount(0);
 
-    // 3. Clicking Alice's tweet expands its properly threaded replies underneath
+    // 3. Clicking Alice's tweet (or consolidated reply button) opens BOTH the inline reply box
+    //    AND its properly threaded, sortable replies underneath!
     await alicePostCard.click();
+    await expect(alicePostCard.getByTestId("inline-reply-input").first()).toBeVisible();
+    await expect(alicePostCard.getByTestId("btn-sort-replies-likes")).toBeVisible();
+    await expect(alicePostCard.getByTestId("btn-sort-replies-recent")).toBeVisible();
     await expect(alicePostCard.getByTestId("reply-card").first()).toContainText(
       "Welcome to the mesh!",
     );
 
     // 4. Nested reply to Bob's reply + deleting Bob's intermediate reply preserves a
     //    "Message deleted" tombstone so Alice's nested reply is NOT reparented out of context!
-    await alicePostCard.getByTestId("btn-reply-nested").first().click();
-    await alicePostCard.getByTestId("inline-reply-input").fill("Nested follow-up!");
-    await alicePostCard.getByTestId("inline-reply-submit").click();
+    const bobReplyNode = alicePostCard.getByTestId("reply-card").first();
+    await bobReplyNode.getByTestId("btn-reply-nested").click();
+    await bobReplyNode.getByTestId("inline-reply-input").fill("Nested follow-up!");
+    await bobReplyNode.getByTestId("inline-reply-submit").click();
     await expect(alicePostCard.getByTestId("expanded-thread")).toContainText(
       "Nested follow-up!",
     );
@@ -905,7 +910,7 @@ test("P1-E11: Landing hero, Architecture manifesto, and Agent Skills hub with cr
       "This page is the database",
     );
 
-    // Navigate to Architecture & Vision manifesto
+    // Navigate to Architecture & Vision manifesto & verify syntax-highlighted SDK snippet
     await page.getByTestId("nav-architecture").click();
     await expect(page.getByTestId("architecture-panel")).toBeVisible();
     await expect(page.getByTestId("architecture-panel")).toContainText(
@@ -913,6 +918,20 @@ test("P1-E11: Landing hero, Architecture manifesto, and Agent Skills hub with cr
     );
     await expect(page.getByTestId("architecture-panel")).toContainText(
       "Self-Healing Daisy-Chained Mesh",
+    );
+    await expect(page.getByTestId("architecture-sdk-code")).toBeVisible();
+
+    // Navigate to Developer Documentation, switch chapters, and verify diagrams + code blocks
+    await page.getByTestId("nav-docs").click();
+    await expect(page.getByTestId("docs-panel")).toBeVisible();
+    await expect(page.getByTestId("docs-quickstart-code")).toBeVisible();
+    await page.getByTestId("docs-nav-encrypted-spaces").click();
+    await expect(page.getByTestId("docs-content")).toContainText(
+      "Zero-metadata private servers",
+    );
+    await page.getByTestId("docs-nav-mesh-media").click();
+    await expect(page.getByTestId("docs-content")).toContainText(
+      "Daisy-chain live streaming",
     );
 
     // Navigate to Agent Skills hub and verify cross-harness install commands

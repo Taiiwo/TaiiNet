@@ -74,6 +74,10 @@ const ArchitecturePanel = dynamic(
   () => import("@/components/ArchitecturePanel").then((m) => m.ArchitecturePanel),
   { ssr: false, loading: LazyPanelFallback },
 );
+const DocsPanel = dynamic(
+  () => import("@/components/DocsPanel").then((m) => m.DocsPanel),
+  { ssr: false, loading: LazyPanelFallback },
+);
 const BrowseServersPanel = dynamic(
   () => import("@/components/BrowseServersPanel").then((m) => m.BrowseServersPanel),
   { ssr: false, loading: LazyPanelFallback },
@@ -146,6 +150,7 @@ type FeedView =
   | { kind: "user"; pubkey: string }
   | { kind: "hosting" }
   | { kind: "architecture" }
+  | { kind: "docs" }
   | { kind: "skills" }
   | {
       kind: "messages";
@@ -220,12 +225,15 @@ export function MicroblogApp() {
 
   // Composer state
   const [composerText, setComposerText] = useState("");
-  // Inline reply target & expanded thread IDs (unified thread tree UX)
+  // Expanded thread IDs, nested inline reply target, and reply sort mode (default: likes!)
   const [inlineReplyTargetId, setInlineReplyTargetId] = useState<string | null>(
     null,
   );
   const [expandedThreadIds, setExpandedThreadIds] = useState<Set<string>>(
     () => new Set(),
+  );
+  const [replySortMode, setReplySortMode] = useState<"likes" | "recent">(
+    "likes",
   );
   const [pendingAttachments, setPendingAttachments] = useState<BlobManifest[]>(
     [],
@@ -676,6 +684,7 @@ export function MicroblogApp() {
       !client ||
       view.kind === "hosting" ||
       view.kind === "architecture" ||
+      view.kind === "docs" ||
       view.kind === "skills" ||
       view.kind === "messages" ||
       view.kind === "stages" ||
@@ -1511,6 +1520,19 @@ export function MicroblogApp() {
               </button>
               <button
                 type="button"
+                data-testid="nav-docs"
+                onClick={() => setView({ kind: "docs" })}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 font-mono text-xs transition whitespace-nowrap ${
+                  view.kind === "docs"
+                    ? "bg-zinc-900 text-zinc-100 border border-zinc-700"
+                    : "text-zinc-400 hover:text-zinc-100 border border-transparent"
+                }`}
+              >
+                <BookOpen className="h-3.5 w-3.5" />
+                Docs
+              </button>
+              <button
+                type="button"
                 data-testid="nav-hosting"
                 onClick={() => setView({ kind: "hosting" })}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 font-mono text-xs transition whitespace-nowrap ${
@@ -1696,7 +1718,7 @@ export function MicroblogApp() {
 
         {/* ACTIVE WORKSPACE CONTENT */}
         <div className="flex-1 min-w-0">
-      {/* FULL-WIDTH VIEWS: ARCHITECTURE, SKILLS, MESSAGES, STAGES, BROWSE, SERVER */}
+      {/* FULL-WIDTH VIEWS: ARCHITECTURE, DOCS, SKILLS, MESSAGES, STAGES, BROWSE, SERVER */}
       {view.kind === "architecture" ? (
         <div className="mx-auto max-w-6xl px-4 py-6">
           <ArchitecturePanel
@@ -1704,6 +1726,16 @@ export function MicroblogApp() {
             onGoToFeed={() => setView({ kind: "global" })}
             onGoToHosting={() => setView({ kind: "hosting" })}
             onGoToSkills={() => setView({ kind: "skills" })}
+            onGoToDocs={() => setView({ kind: "docs" })}
+          />
+        </div>
+      ) : view.kind === "docs" ? (
+        <div className="mx-auto max-w-6xl px-4 py-6">
+          <DocsPanel
+            onGoToArchitecture={() => setView({ kind: "architecture" })}
+            onGoToSkills={() => setView({ kind: "skills" })}
+            onGoToHosting={() => setView({ kind: "hosting" })}
+            onGoToFeed={() => setView({ kind: "global" })}
           />
         </div>
       ) : view.kind === "skills" ? (
@@ -2549,9 +2581,23 @@ export function MicroblogApp() {
                         const quotedParent = post.replyTo
                           ? postThreadIndex.byId.get(post.replyTo) ?? null
                           : null;
-                        const isReplyingInline =
-                          inlineReplyTargetId === post.entityId;
                         const isMine = post.pubkey === pubkey;
+
+                        const sortThreadNodes = (
+                          a: { item: CoreMessageItem },
+                          b: { item: CoreMessageItem },
+                        ) => {
+                          if (replySortMode === "likes") {
+                            const likesA =
+                              reactionSummary.likes.get(a.item.entityId)
+                                ?.size ?? 0;
+                            const likesB =
+                              reactionSummary.likes.get(b.item.entityId)
+                                ?.size ?? 0;
+                            if (likesB !== likesA) return likesB - likesA;
+                          }
+                          return b.item.createdAt - a.item.createdAt;
+                        };
 
                         const postDisplayName =
                           profileMap.get(post.pubkey)?.displayName ||
@@ -2668,14 +2714,15 @@ export function MicroblogApp() {
                                 data-testid="btn-reply"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  setInlineReplyTargetId((prev) =>
-                                    prev === post.entityId
-                                      ? null
-                                      : post.entityId,
-                                  );
+                                  toggleThreadExpanded(post.entityId);
                                 }}
+                                title={
+                                  isExpanded
+                                    ? "Hide replies & reply box"
+                                    : "Reply & view thread"
+                                }
                                 className={`inline-flex items-center gap-1.5 transition ${
-                                  isReplyingInline
+                                  isExpanded
                                     ? "text-emerald-400 font-semibold"
                                     : "hover:text-zinc-200"
                                 }`}
@@ -2687,7 +2734,6 @@ export function MicroblogApp() {
                                 >
                                   {totalReplyCount}
                                 </span>
-                                <span>Reply</span>
                               </button>
 
                               <button
@@ -2741,112 +2787,143 @@ export function MicroblogApp() {
                                   {repostSet?.size ?? 0}
                                 </span>
                               </button>
-
-                              {totalReplyCount > 0 && (
-                                <button
-                                  type="button"
-                                  data-testid="btn-toggle-thread"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    toggleThreadExpanded(post.entityId);
-                                  }}
-                                  className="ml-auto font-mono text-[10px] text-emerald-400 hover:underline"
-                                >
-                                  {isExpanded
-                                    ? "Hide thread"
-                                    : `View thread (${totalReplyCount})`}
-                                </button>
-                              )}
                             </div>
 
-                            {/* Inline Reply Composer directly beneath this tweet */}
-                            {isReplyingInline && (
-                              <InlineReplyComposer
-                                client={client}
-                                maxLength={280}
-                                replyingToLabel={postDisplayName}
-                                onCancel={() => setInlineReplyTargetId(null)}
-                                onSubmit={async (txt, atts) => {
-                                  await handlePublishInlineReply(
-                                    { ...post, tags: post.tags ?? [] },
-                                    txt,
-                                    atts,
-                                    post.entityId,
-                                  );
-                                }}
-                              />
-                            )}
-
-                            {/* Click-to-Expand Properly Threaded Replies (shared ThreadTree engine!) */}
+                            {/* Consolidated Expanded Thread: Inline Reply Box + Sorted Paginated Replies */}
                             {isExpanded && (
                               <div
                                 data-testid="expanded-thread"
                                 onClick={(e) => e.stopPropagation()}
-                                className="mt-3 pt-2 border-t border-zinc-800/80 space-y-2"
+                                className="mt-3 pt-2.5 border-t border-zinc-800/80 space-y-3"
                               >
-                                {threadNodes.length === 0 ? (
-                                  <div className="font-mono text-[11px] text-zinc-500 py-2">
-                                    No replies yet — click Reply above to start
-                                    a thread.
-                                  </div>
-                                ) : (
-                                  <ThreadTree
-                                    nodes={threadNodes}
-                                    client={client}
-                                    myPubkey={pubkey}
-                                    activeReplyTargetId={inlineReplyTargetId}
-                                    onStartReply={(item) =>
-                                      setInlineReplyTargetId(item.entityId)
-                                    }
-                                    onCancelReply={() =>
-                                      setInlineReplyTargetId(null)
-                                    }
-                                    onSubmitReply={async (parent, txt, atts) => {
-                                      await handlePublishInlineReply(
+                                <InlineReplyComposer
+                                  client={client}
+                                  maxLength={280}
+                                  replyingToLabel={postDisplayName}
+                                  onCancel={() =>
+                                    toggleThreadExpanded(post.entityId)
+                                  }
+                                  onSubmit={async (txt, atts) => {
+                                    await handlePublishInlineReply(
+                                      { ...post, tags: post.tags ?? [] },
+                                      txt,
+                                      atts,
+                                      post.entityId,
+                                    );
+                                  }}
+                                />
+
+                                {threadNodes.length > 0 && (
+                                  <div className="space-y-2">
+                                    <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-zinc-500">
+                                      <span>
+                                        {totalReplyCount}{" "}
+                                        {totalReplyCount === 1
+                                          ? "reply"
+                                          : "replies"}
+                                      </span>
+                                      <div className="inline-flex items-center gap-1">
+                                        <span className="text-zinc-600">
+                                          Sort:
+                                        </span>
+                                        <button
+                                          type="button"
+                                          data-testid="btn-sort-replies-likes"
+                                          onClick={() =>
+                                            setReplySortMode("likes")
+                                          }
+                                          className={`px-1.5 py-0.5 border transition ${
+                                            replySortMode === "likes"
+                                              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                                              : "border-zinc-800 bg-[#09090b] text-zinc-400 hover:text-zinc-200"
+                                          }`}
+                                        >
+                                          Top (Likes)
+                                        </button>
+                                        <button
+                                          type="button"
+                                          data-testid="btn-sort-replies-recent"
+                                          onClick={() =>
+                                            setReplySortMode("recent")
+                                          }
+                                          className={`px-1.5 py-0.5 border transition ${
+                                            replySortMode === "recent"
+                                              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                                              : "border-zinc-800 bg-[#09090b] text-zinc-400 hover:text-zinc-200"
+                                          }`}
+                                        >
+                                          Recent
+                                        </button>
+                                      </div>
+                                    </div>
+
+                                    <ThreadTree
+                                      nodes={threadNodes}
+                                      client={client}
+                                      myPubkey={pubkey}
+                                      activeReplyTargetId={inlineReplyTargetId}
+                                      onStartReply={(item) =>
+                                        setInlineReplyTargetId(item.entityId)
+                                      }
+                                      onCancelReply={() =>
+                                        setInlineReplyTargetId(null)
+                                      }
+                                      onSubmitReply={async (
                                         parent,
                                         txt,
                                         atts,
-                                        post.entityId,
-                                      );
-                                    }}
-                                    renderHeader={(item) =>
-                                      renderAuthorHeader(
-                                        item.pubkey,
-                                        item.createdAt,
-                                        true,
-                                      )
-                                    }
-                                    renderBody={(item) =>
-                                      renderPostText(item.text)
-                                    }
-                                    getAuthorLabel={(item) =>
-                                      profileMap.get(item.pubkey)
-                                        ?.displayName || shortKey(item.pubkey)
-                                    }
-                                    reactions={{
-                                      getLikeCount: (id) =>
-                                        reactionSummary.likes.get(id)?.size ??
-                                        0,
-                                      isLikedByMe: (id) =>
-                                        reactionSummary.likes
-                                          .get(id)
-                                          ?.has(pubkey) ?? false,
-                                      onToggleLike: (id) =>
-                                        void handleToggleReaction(id, "like"),
-                                      getRepostCount: (id) =>
-                                        reactionSummary.reposts.get(id)?.size ??
-                                        0,
-                                      isRepostedByMe: (id) =>
-                                        reactionSummary.reposts
-                                          .get(id)
-                                          ?.has(pubkey) ?? false,
-                                      onToggleRepost: (id) =>
-                                        void handleToggleReaction(id, "repost"),
-                                    }}
-                                    onDelete={(item) =>
-                                      void handleDeletePost(item.entityId)
-                                    }
-                                  />
+                                      ) => {
+                                        await handlePublishInlineReply(
+                                          parent,
+                                          txt,
+                                          atts,
+                                          post.entityId,
+                                        );
+                                      }}
+                                      renderHeader={(item) =>
+                                        renderAuthorHeader(
+                                          item.pubkey,
+                                          item.createdAt,
+                                          true,
+                                        )
+                                      }
+                                      renderBody={(item) =>
+                                        renderPostText(item.text)
+                                      }
+                                      getAuthorLabel={(item) =>
+                                        profileMap.get(item.pubkey)
+                                          ?.displayName || shortKey(item.pubkey)
+                                      }
+                                      pageSize={5}
+                                      sortNodes={sortThreadNodes}
+                                      reactions={{
+                                        getLikeCount: (id) =>
+                                          reactionSummary.likes.get(id)?.size ??
+                                          0,
+                                        isLikedByMe: (id) =>
+                                          reactionSummary.likes
+                                            .get(id)
+                                            ?.has(pubkey) ?? false,
+                                        onToggleLike: (id) =>
+                                          void handleToggleReaction(id, "like"),
+                                        getRepostCount: (id) =>
+                                          reactionSummary.reposts.get(id)
+                                            ?.size ?? 0,
+                                        isRepostedByMe: (id) =>
+                                          reactionSummary.reposts
+                                            .get(id)
+                                            ?.has(pubkey) ?? false,
+                                        onToggleRepost: (id) =>
+                                          void handleToggleReaction(
+                                            id,
+                                            "repost",
+                                          ),
+                                      }}
+                                      onDelete={(item) =>
+                                        void handleDeletePost(item.entityId)
+                                      }
+                                    />
+                                  </div>
                                 )}
                               </div>
                             )}
