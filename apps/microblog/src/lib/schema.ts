@@ -36,6 +36,8 @@ export interface PostPayload {
   text: string;
   tags: string[];
   replyTo?: string;
+  /** Root ancestor entityId (identical threading model to ChannelMessagePayload) */
+  threadId?: string;
   repostOf?: string;
   attachments?: BlobManifest[];
 }
@@ -272,7 +274,7 @@ export const microblogSchema = defineSchema({
   posts: defineCollection<PostPayload>({
     mode: "lww",
     ownership: "author",
-    indexes: ["author", "tags", "replyTo", "repostOf"],
+    indexes: ["author", "tags", "replyTo", "threadId", "repostOf"],
     globalIndex: true,
     validate: {
       text: { $type: "string", $len: { $gte: 1, $lte: 280 } },

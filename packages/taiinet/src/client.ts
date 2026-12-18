@@ -46,6 +46,7 @@ export type MaterializedDoc<T extends Record<string, unknown>> = T & {
   pubkey: string;
   createdAt: number;
   updatedAt: number;
+  deleted?: boolean;
 };
 
 export interface QueryOptions {
@@ -110,6 +111,7 @@ function toMaterializedDoc<T extends Record<string, unknown>>(
     pubkey: entity.pubkey,
     createdAt: entity.createdAt,
     updatedAt: entity.updatedAt,
+    ...(entity.deleted ? { deleted: true } : {}),
   };
 }
 

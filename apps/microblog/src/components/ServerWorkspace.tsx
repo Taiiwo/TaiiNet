@@ -27,6 +27,7 @@ import {
   Send,
   Settings,
   Shield,
+  ShieldAlert,
   Tag,
   Terminal,
   Trash2,
@@ -67,6 +68,7 @@ import {
 } from "taiinet";
 import { AvatarBadge, PostAttachmentItem } from "@/components/BlobMedia";
 import { StageRoomPanel } from "@/components/StageRoomPanel";
+import { ThreadTree } from "@/components/ThreadTree";
 import { extractPastedFiles } from "@/lib/media";
 import {
   type ChannelCardStatePayload,
@@ -80,6 +82,7 @@ import {
   shortKey,
   type SpaceGovernancePayload,
 } from "@/lib/schema";
+import { buildThreadIndex, type CoreMessageItem } from "@/lib/threads";
 import { useAutoScroll } from "@/lib/useAutoScroll";
 import type {
   InboxNoticePayload,
@@ -99,21 +102,12 @@ interface ServerWorkspaceProps {
   verifiedHandleByPubkey: Map<string, string>;
 }
 
-interface UnifiedChannelMessage {
-  entityId: string;
-  pubkey: string;
-  createdAt: number;
+interface UnifiedChannelMessage extends CoreMessageItem {
   spaceId: string;
   channelId: string;
   author: string;
-  text: string;
-  tags: string[];
-  title?: string;
-  replyTo?: string;
-  threadId?: string;
   kanbanColumn?: string;
   folderPath?: string;
-  attachments?: BlobManifest[];
 }
 
 function normalizeTag(raw: string): string {
@@ -158,6 +152,9 @@ export function ServerWorkspace({
     Record<string, ChannelViewMode>
   >({});
   const [openThreadId, setOpenThreadId] = useState<string | null>(null);
+  const [threadNestedReplyId, setThreadNestedReplyId] = useState<string | null>(
+    null,
+  );
   const [showSettings, setShowSettings] = useState(false);
   const [settingsTab, setSettingsTab] = useState<
     "roles" | "channels" | "members" | "invites" | "audit" | "persist"
@@ -243,7 +240,11 @@ export function ServerWorkspace({
       .watch({ spaceId }, { sort: { createdAt: 1 } }, setGovDocs);
     const u2 = client
       .collection("channel_messages")
-      .watch({ spaceId }, { sort: { createdAt: 1 } }, setMsgDocs);
+      .watch(
+        { spaceId },
+        { sort: { createdAt: 1 }, includeDeleted: true },
+        setMsgDocs,
+      );
     const u3 = client
       .collection("channel_card_state")
       .watch({ spaceId }, { sort: { updatedAt: 1 } }, setCardStateDocs);
@@ -314,6 +315,7 @@ export function ServerWorkspace({
           kanbanColumn: d.kanbanColumn,
           folderPath: d.folderPath,
           attachments: d.attachments,
+          ...(d.deleted ? { deleted: true, deletedReason: "Message deleted" } : {}),
         }));
         const cardMap = new Map<
           string,
@@ -359,23 +361,32 @@ export function ServerWorkspace({
               });
             } else if (inner.collection === "channel_messages") {
               const p = inner.payload as ChannelMessagePayload;
-              msgs.push({
-                entityId: inner.entityId ?? inner.id,
-                pubkey: inner.pubkey,
-                createdAt: inner.createdAt,
-                spaceId: p.spaceId,
-                channelId: p.channelId,
-                // Always bind display author to verified inner Ed25519 signer!
-                author: inner.pubkey,
-                text: p.text,
-                tags: p.tags ?? [],
-                title: p.title,
-                replyTo: p.replyTo,
-                threadId: p.threadId,
-                kanbanColumn: p.kanbanColumn,
-                folderPath: p.folderPath,
-                attachments: p.attachments,
-              });
+              const eid = inner.entityId ?? inner.id;
+              if (inner.kind === "delete") {
+                const target = msgs.find((m) => m.entityId === eid);
+                if (target && target.pubkey === inner.pubkey) {
+                  target.deleted = true;
+                  target.deletedReason = "Message deleted";
+                }
+              } else {
+                msgs.push({
+                  entityId: eid,
+                  pubkey: inner.pubkey,
+                  createdAt: inner.createdAt,
+                  spaceId: p.spaceId,
+                  channelId: p.channelId,
+                  // Always bind display author to verified inner Ed25519 signer!
+                  author: inner.pubkey,
+                  text: p.text,
+                  tags: p.tags ?? [],
+                  title: p.title,
+                  replyTo: p.replyTo,
+                  threadId: p.threadId,
+                  kanbanColumn: p.kanbanColumn,
+                  folderPath: p.folderPath,
+                  attachments: p.attachments,
+                });
+              }
             } else if (inner.collection === "channel_card_state") {
               const p = inner.payload as ChannelCardStatePayload;
               const prev = cardMap.get(p.messageId);
@@ -520,11 +531,48 @@ export function ServerWorkspace({
     );
   }, [activeChannel, localCustomCols]);
 
-  // Channel messages filtered through causal RBAC omission
-  const channelMessages = useMemo(() => {
-    if (!spaceState || !activeChannel) return [];
+  // Channel messages filtered through causal RBAC omission + unified ThreadIndex with tombstones!
+  const { channelMessages, channelThreadIndex } = useMemo(() => {
+    if (!spaceState || !activeChannel) {
+      return {
+        channelMessages: [] as UnifiedChannelMessage[],
+        channelThreadIndex: buildThreadIndex<UnifiedChannelMessage>([]),
+      };
+    }
     const forCh = allMessages.filter((m) => m.channelId === activeChannel.id);
-    return filterChannelMessages(spaceState, activeChannel.id, forCh, pubkey);
+    const liveCandidates = forCh.filter(
+      (m) => !m.deleted && !spaceState.moderatedMessageIds.has(m.entityId),
+    );
+    const acceptedLive = filterChannelMessages(
+      spaceState,
+      activeChannel.id,
+      liveCandidates,
+      pubkey,
+    );
+    const acceptedLiveIds = new Set(acceptedLive.map((m) => m.entityId));
+
+    // Preserve tombstones for author-deleted or moderator-deleted messages so any
+    // existing replies below them keep their exact causal parent context!
+    const withTombstones: UnifiedChannelMessage[] = [];
+    for (const m of forCh) {
+      if (acceptedLiveIds.has(m.entityId)) {
+        withTombstones.push(m);
+      } else if (m.deleted || spaceState.moderatedMessageIds.has(m.entityId)) {
+        withTombstones.push({
+          ...m,
+          deleted: true,
+          deletedReason: spaceState.moderatedMessageIds.has(m.entityId)
+            ? "Message removed by moderator"
+            : "Message deleted",
+        });
+      }
+    }
+
+    const idx = buildThreadIndex(withTombstones);
+    const visible = withTombstones.filter(
+      (m) => !m.deleted || idx.hasLiveDescendants(m.entityId),
+    );
+    return { channelMessages: visible, channelThreadIndex: idx };
   }, [spaceState, activeChannel, allMessages, pubkey]);
 
   const getEffectiveColumn = (m: UnifiedChannelMessage): string => {
@@ -930,6 +978,47 @@ export function ServerWorkspace({
       attachments,
     });
     threadScroll.scrollToBottom("smooth");
+  };
+
+  const handleDeleteChannelMessage = async (msg: UnifiedChannelMessage) => {
+    if (msg.pubkey === pubkey) {
+      if (isPrivate && keyring) {
+        const inner = createEvent(client.getIdentity(), {
+          collection: "channel_messages",
+          kind: "delete",
+          entityId: msg.entityId,
+          indexes: [keyring.topicId],
+          payload: {},
+        });
+        const env = sealSignedEvent(
+          inner,
+          keyring.getCurrentKey(),
+          keyring.topicId,
+          keyring.getCurrentEpoch(),
+        );
+        await client.collection("envelopes").put(
+          { topic: keyring.topicId, kind: "envelope", envelope: env },
+          { anonymousOuter: true },
+        );
+      } else {
+        await client.collection("channel_messages").delete(msg.entityId);
+      }
+      return;
+    }
+    if (
+      spaceState &&
+      activeChannel &&
+      hasPermission(
+        resolveMemberPermissions(spaceState, pubkey, activeChannel.id),
+        Permissions.MANAGE_MESSAGES,
+      )
+    ) {
+      await emitGovernance({
+        action: "message.moderate_delete",
+        spaceId,
+        messageId: msg.entityId,
+      });
+    }
   };
 
   const emitCardState = async (
@@ -1967,45 +2056,57 @@ export function ServerWorkspace({
                                 >
                                   Reply / Thread
                                 </button>
-                                {canModDelete && (
-                                  <button
-                                    type="button"
-                                    data-testid="btn-mod-delete-msg"
-                                    onClick={() =>
-                                      void emitGovernance({
-                                        action: "message.moderate_delete",
-                                        spaceId,
-                                        messageId: msg.entityId,
-                                      })
-                                    }
-                                    className="text-zinc-600 hover:text-rose-400 p-0.5"
-                                    title="Delete message"
-                                  >
-                                    <Trash2 className="h-3 w-3" />
-                                  </button>
-                                )}
+                                {(canModDelete || msg.pubkey === pubkey) &&
+                                  !msg.deleted && (
+                                    <button
+                                      type="button"
+                                      data-testid="btn-mod-delete-msg"
+                                      onClick={() =>
+                                        void handleDeleteChannelMessage(msg)
+                                      }
+                                      className="text-zinc-600 hover:text-rose-400 p-0.5"
+                                      title="Delete message"
+                                    >
+                                      <Trash2 className="h-3 w-3" />
+                                    </button>
+                                  )}
                               </div>
                             </div>
 
-                            {msg.title && (
-                              <div className="text-xs font-semibold text-zinc-100">
-                                {msg.title}
+                            {msg.deleted ? (
+                              <div
+                                data-testid="deleted-tombstone"
+                                className="border border-dashed border-zinc-800 bg-[#09090b] px-3 py-2 inline-flex items-center gap-2 font-mono text-[11px] italic text-zinc-500"
+                              >
+                                <ShieldAlert className="h-3.5 w-3.5 text-zinc-600 shrink-0" />
+                                <span>
+                                  {msg.deletedReason || "Message deleted"} —
+                                  preserved to protect thread context
+                                </span>
                               </div>
-                            )}
-                            <p className="text-[13.5px] text-zinc-200 whitespace-pre-wrap break-words leading-relaxed">
-                              {msg.text}
-                            </p>
+                            ) : (
+                              <>
+                                {msg.title && (
+                                  <div className="text-xs font-semibold text-zinc-100">
+                                    {msg.title}
+                                  </div>
+                                )}
+                                <p className="text-[13.5px] text-zinc-200 whitespace-pre-wrap break-words leading-relaxed">
+                                  {msg.text}
+                                </p>
 
-                            {msg.attachments && msg.attachments.length > 0 && (
-                              <div className="space-y-2 max-w-2xl">
-                                {msg.attachments.map((att) => (
-                                  <PostAttachmentItem
-                                    key={att.hash}
-                                    client={client}
-                                    manifest={att}
-                                  />
-                                ))}
-                              </div>
+                                {msg.attachments && msg.attachments.length > 0 && (
+                                  <div className="space-y-2 max-w-2xl">
+                                    {msg.attachments.map((att) => (
+                                      <PostAttachmentItem
+                                        key={att.hash}
+                                        client={client}
+                                        manifest={att}
+                                      />
+                                    ))}
+                                  </div>
+                                )}
+                              </>
                             )}
 
                             {/* Inline tags + thread badge (add button moved next to Reply in header) */}
@@ -2704,56 +2805,92 @@ export function ServerWorkspace({
 
                 {/* Root Message + Tags */}
                 <div className="shrink-0 p-3.5 border-b border-zinc-800 bg-[#09090b] space-y-2">
-                  <div className="font-mono text-[10px] text-zinc-500">
-                    {nameFor(openThreadRoot.author)} ·{" "}
-                    {formatRelativeTime(openThreadRoot.createdAt)}
-                  </div>
-                  <p className="text-xs text-zinc-200 whitespace-pre-wrap">
-                    {openThreadRoot.text}
-                  </p>
-                  {renderCardTags(openThreadRoot, "thread")}
+                  {openThreadRoot.deleted ? (
+                    <div
+                      data-testid="deleted-tombstone"
+                      className="inline-flex items-center gap-2 font-mono text-[11px] italic text-zinc-500"
+                    >
+                      <ShieldAlert className="h-3.5 w-3.5 text-zinc-600 shrink-0" />
+                      <span>
+                        {openThreadRoot.deletedReason || "Message deleted"}
+                      </span>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="font-mono text-[10px] text-zinc-500">
+                        {nameFor(openThreadRoot.pubkey)} ·{" "}
+                        {formatRelativeTime(openThreadRoot.createdAt)}
+                      </div>
+                      <p className="text-xs text-zinc-200 whitespace-pre-wrap">
+                        {openThreadRoot.text}
+                      </p>
+                      {renderCardTags(openThreadRoot, "thread")}
+                    </>
+                  )}
                 </div>
 
-                {/* Auto-Scrolling Thread Replies */}
+                {/* Auto-Scrolling Threaded Replies (shared recursive ThreadTree engine!) */}
                 <div
                   ref={threadScroll.containerRef}
                   onScroll={threadScroll.onScroll}
-                  className="flex-1 min-h-0 overflow-y-auto divide-y divide-zinc-800/70"
+                  className="flex-1 min-h-0 overflow-y-auto p-3"
                 >
-                  {openThreadReplies.length === 0 ? (
-                    <div className="p-6 text-center font-mono text-[11px] text-zinc-500">
-                      No replies in this thread yet.
-                    </div>
-                  ) : (
-                    openThreadReplies.map((r) => (
-                      <div
-                        key={r.entityId}
-                        data-testid="thread-drawer-reply"
-                        className="p-3.5 space-y-1.5"
-                      >
-                        <div className="flex items-center gap-2 font-mono text-[10px] text-zinc-500">
-                          <span className="text-zinc-200 font-sans font-semibold text-xs">
-                            {nameFor(r.author)}
-                          </span>
-                          <span>{formatRelativeTime(r.createdAt)}</span>
+                  {(() => {
+                    const treeNodes = channelThreadIndex.buildSubtree(
+                      openThreadRoot.entityId,
+                    );
+                    if (treeNodes.length === 0) {
+                      return (
+                        <div className="p-6 text-center font-mono text-[11px] text-zinc-500">
+                          No replies in this thread yet.
                         </div>
-                        <p className="text-xs text-zinc-300 whitespace-pre-wrap">
-                          {r.text}
-                        </p>
-                        {r.attachments && r.attachments.length > 0 && (
-                          <div className="space-y-1.5">
-                            {r.attachments.map((att) => (
-                              <PostAttachmentItem
-                                key={att.hash}
-                                client={client}
-                                manifest={att}
-                              />
-                            ))}
+                      );
+                    }
+                    return (
+                      <ThreadTree
+                        nodes={treeNodes}
+                        client={client}
+                        myPubkey={pubkey}
+                        activeReplyTargetId={threadNestedReplyId}
+                        onStartReply={(item) =>
+                          setThreadNestedReplyId(item.entityId)
+                        }
+                        onCancelReply={() => setThreadNestedReplyId(null)}
+                        onSubmitReply={async (parent, txt, atts) => {
+                          await publishChannelMessage({
+                            text: txt,
+                            replyTo: parent,
+                            explicitThreadId: openThreadRoot.entityId,
+                            attachments: atts,
+                          });
+                          setThreadNestedReplyId(null);
+                          threadScroll.scrollToBottom("smooth");
+                        }}
+                        renderHeader={(item) => (
+                          <div className="flex items-center gap-2 font-mono text-[10px] text-zinc-500">
+                            <span className="text-zinc-200 font-sans font-semibold text-xs">
+                              {nameFor(item.pubkey)}
+                            </span>
+                            <span>{formatRelativeTime(item.createdAt)}</span>
                           </div>
                         )}
-                      </div>
-                    ))
-                  )}
+                        renderBody={(item) => item.text}
+                        getAuthorLabel={(item) => nameFor(item.pubkey)}
+                        maxReplyLength={4000}
+                        canDelete={(item) =>
+                          item.pubkey === pubkey ||
+                          hasPermission(
+                            myChannelPerms,
+                            Permissions.MANAGE_MESSAGES,
+                          )
+                        }
+                        onDelete={(item) =>
+                          void handleDeleteChannelMessage(item)
+                        }
+                        nodeTestId="thread-drawer-reply"
+                      />
+                    );
+                  })()}
                 </div>
 
                 {/* Pinned Thread Reply Composer (with Image Paste!) */}

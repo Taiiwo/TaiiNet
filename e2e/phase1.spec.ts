@@ -170,14 +170,66 @@ test("P1-E1: Fresh user flow — 2 tabs, profiles, post with #taiinet, reply, li
 
     await tab2.getByTestId("btn-like").first().click();
     await tab2.getByTestId("btn-repost").first().click();
+    // Replies now happen INLINE directly under the tweet (not in the top New Post box!)
     await tab2.getByTestId("btn-reply").first().click();
-    await tab2.getByTestId("composer-input").fill("Welcome to the mesh!");
-    await tab2.getByTestId("composer-submit").click();
+    await expect(tab2.getByTestId("inline-reply-input")).toBeVisible();
+    await tab2.getByTestId("inline-reply-input").fill("Welcome to the mesh!");
+    await tab2.getByTestId("inline-reply-submit").click();
 
-    await expect(tab1.getByTestId("like-count").first()).toHaveText("1");
-    await expect(tab1.getByTestId("repost-count").first()).toHaveText("1");
-    await expect(tab1.getByTestId("reply-card").first()).toContainText(
+    // 1. Reply appears as a quote-style post in Tab 1's feed quoting Alice's tweet
+    const bobQuoteCard = tab1
+      .getByTestId("post-card")
+      .filter({ hasText: "Welcome to the mesh!" })
+      .first();
+    await expect(bobQuoteCard).toBeVisible();
+    await expect(bobQuoteCard.getByTestId("quoted-parent")).toContainText(
+      "Hello decentralized world #taiinet",
+    );
+
+    // 2. Replies are collapsed by default on Alice's tweet until clicked
+    const aliceInitial = tab1
+      .getByTestId("post-card")
+      .filter({ hasText: "Hello decentralized world #taiinet" })
+      .filter({ hasNotText: "Welcome to the mesh!" })
+      .first();
+    const aliceEntityId = await aliceInitial.getAttribute("data-entity-id");
+    expect(aliceEntityId).toBeTruthy();
+    const alicePostCard = tab1.locator(
+      `[data-testid="post-card"][data-entity-id="${aliceEntityId}"]`,
+    );
+    await expect(alicePostCard.getByTestId("like-count")).toHaveText("1");
+    await expect(alicePostCard.getByTestId("repost-count")).toHaveText("1");
+    await expect(alicePostCard.getByTestId("reply-count")).toHaveText("1");
+    await expect(alicePostCard.getByTestId("expanded-thread")).toHaveCount(0);
+
+    // 3. Clicking Alice's tweet expands its properly threaded replies underneath
+    await alicePostCard.click();
+    await expect(alicePostCard.getByTestId("reply-card").first()).toContainText(
       "Welcome to the mesh!",
+    );
+
+    // 4. Nested reply to Bob's reply + deleting Bob's intermediate reply preserves a
+    //    "Message deleted" tombstone so Alice's nested reply is NOT reparented out of context!
+    await alicePostCard.getByTestId("btn-reply-nested").first().click();
+    await alicePostCard.getByTestId("inline-reply-input").fill("Nested follow-up!");
+    await alicePostCard.getByTestId("inline-reply-submit").click();
+    await expect(alicePostCard.getByTestId("expanded-thread")).toContainText(
+      "Nested follow-up!",
+    );
+
+    // Bob deletes his intermediate reply -> replaced with "Message deleted" tombstone!
+    await tab2
+      .getByTestId("post-card")
+      .filter({ hasText: "Welcome to the mesh!" })
+      .filter({ hasNotText: "Nested follow-up!" })
+      .first()
+      .getByTestId("btn-delete-post")
+      .click();
+    await expect(
+      alicePostCard.getByTestId("deleted-tombstone").first(),
+    ).toContainText("Message deleted");
+    await expect(alicePostCard.getByTestId("expanded-thread")).toContainText(
+      "Nested follow-up!",
     );
 
     await tab2.getByRole("button", { name: "#taiinet" }).first().click();
@@ -186,8 +238,8 @@ test("P1-E1: Fresh user flow — 2 tabs, profiles, post with #taiinet, reply, li
       "Hello decentralized world #taiinet",
     );
 
-    await tab1.getByTestId("btn-delete-post").first().click();
-    await expect(tab1.getByTestId("post-card")).toHaveCount(0);
+    // Deleting Alice's standalone root post removes it from the #taiinet tag feed
+    await alicePostCard.getByTestId("btn-delete-post").click();
     await expect(tab2.getByTestId("post-card")).toHaveCount(0);
   } finally {
     await ctx1.close();
@@ -249,13 +301,16 @@ test("P1-E2: Seeder-kill resilience — 3 tabs keep messaging over WebRTC with s
 
     await tab2.getByTestId("btn-reply").first().click();
     await tab2
-      .getByTestId("composer-input")
+      .getByTestId("inline-reply-input")
       .fill("Reply over pure WebRTC mesh!");
-    await tab2.getByTestId("composer-submit").click();
+    await tab2.getByTestId("inline-reply-submit").click();
 
-    await expect(tab3.getByTestId("reply-card").first()).toContainText(
-      "Reply over pure WebRTC mesh!",
-    );
+    await expect(
+      tab3
+        .getByTestId("post-card")
+        .filter({ hasText: "Reply over pure WebRTC mesh!" })
+        .first(),
+    ).toBeVisible();
 
     seeder = await startSeederProcess({ port, dbPath, pins: ["all"] });
     await expect(tab1.getByTestId("hud-ws-relays")).toHaveText("1", {
@@ -277,12 +332,20 @@ test("P1-E2: Seeder-kill resilience — 3 tabs keep messaging over WebRTC with s
     const tab4 = await ctx4.newPage();
     try {
       await tab4.goto(appUrl);
-      await expect(tab4.getByTestId("post-card").first()).toContainText(
-        "Post sent while seeder is DEAD #resilient",
+      const tab4Root = tab4
+        .getByTestId("post-card")
+        .filter({ hasText: "Post sent while seeder is DEAD #resilient" })
+        .filter({ hasNotText: "Reply over pure WebRTC mesh!" })
+        .first();
+      await expect(tab4Root).toBeVisible();
+      const tab4RootId = await tab4Root.getAttribute("data-entity-id");
+      const tab4RootById = tab4.locator(
+        `[data-testid="post-card"][data-entity-id="${tab4RootId}"]`,
       );
-      await expect(tab4.getByTestId("reply-card").first()).toContainText(
-        "Reply over pure WebRTC mesh!",
-      );
+      await tab4RootById.click();
+      await expect(
+        tab4RootById.getByTestId("reply-card").first(),
+      ).toContainText("Reply over pure WebRTC mesh!");
     } finally {
       await ctx4.close();
     }
